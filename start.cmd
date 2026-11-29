@@ -1,9 +1,8 @@
 @echo off
 cd /d "%~dp0"
-if not exist .venv\Scripts\python.exe (
-    python -m venv .venv
-    .venv\Scripts\python.exe -m pip install -r requirements.txt
-    if errorlevel 1 exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"
+if errorlevel 1 (
+  echo.
+  echo Start failed. Please keep this window open and send me the error text.
+  pause
 )
-start "" .venv\Scripts\pythonw.exe -m mural_agent.desktop
-

@@ -1,13 +1,54 @@
-.venv/
-__pycache__/
-.pytest_cache/
-*.pyc
+# Secrets and local env
 .env
-data/
-models/
-*.log
-artifacts/
-build/
-dist/
-*.exe
+.env.*
+!.env.example
 
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Runtime data and logs
+data/
+datasets/
+desktop.log
+desktop.lock
+*.sqlite3
+*.sqlite
+
+# Demo / experiment run outputs
+demos/
+**/e2e-*/
+**/hole-fill-*/
+sessions/
+
+# Model weights (keep README)
+models/*.pt
+models/*.pth
+models/*.safetensors
+models/*.ckpt
+models/*.bin
+models/*.onnx
+
+# Training caches and scratch helpers
+training/data/
+training/hf_cache/
+training/runs/
+training/__pycache__/
+training/_*.py
+!training/__init__.py
+
+# Vendor / caches
+_vendor/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.cache/
+.DS_Store
+Thumbs.db
+
+# Packaging output (portable zips are published as Releases, not committed)
+packaging/out/

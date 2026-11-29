@@ -1,12 +1,8 @@
-# Runtime for the shipped desktop shell (Qt WebEngine + local engine).
-# GPU/model packages live in requirements-models.txt; test/dev-only packages
-# (pytest, PyInstaller, the FastAPI regression adapter) live in requirements-dev.txt.
-pillow>=11,<13
-numpy>=2,<3
-opencv-python-headless>=4.11,<5
-scikit-image>=0.26,<0.28
-httpx>=0.28,<1
-pydantic>=2,<3
-PySide6-Essentials>=6.8,<7
-PySide6-Addons>=6.8,<7
-PySide6-WebEngine>=6.8,<7
+# 拾壁 2.0 is designed to run with the official 拾壁 virtualenv so it can
+# reuse the already-installed PyTorch / Qt / OpenCV stack and the local
+# model weights. Do not install a second copy unless that venv is missing.
+#
+# Interpreter:  D:\lyn\壁画修复agent\.venv\Scripts\python.exe
+# Weights (read-only): D:\lyn\壁画修复agent\models\
+#
+# The official repository itself is never modified by this project.
