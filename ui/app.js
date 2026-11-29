@@ -1,1458 +1,665 @@
-(() => {
-  const $ = (selector, root = document) => root.querySelector(selector);
-  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const ACTIVE = ['queued', 'planning', 'running', 'evaluating'];
-  const state = { bridge: null, image: null, job: null, candidate: null, keepEmpty: false, maskStrokes: [], regionStrokes: [], strokeOrder: [], currentStroke: null,
-    baseMask: null, maskDirty: false, tool: 'brush', brushSize: 28, zoom: 1, promptPoints: [], promptLabels: [], promptBox: null,
-    proposal: null, references: [], selectedReference: null, registration: null, lastSnapshot: null, toastTimer: null,
-    auxVersion: -1, damageItems: [], selectedDamage: null, activeJobId: null, running: false, autoBusy: false, damageDrawMode: false, damageDraw: null, damageJobKey: null,
-    batchJobIds: [], defectSubmitting: false, triple: { largeJobId: null, fullJobId: null } };
-  const canvas = $('#mask-canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const regionCanvas = $('#region-canvas');
-  const regionCtx = regionCanvas ? regionCanvas.getContext('2d', { willReadFrequently: true }) : null;
-  // Opaque category labels are separate from the translucent display colours.
-  // Red encodes unrestorable; blue encodes uncertain (including its alias).
-  const regionClasses = document.createElement('canvas');
-  const regionClassCtx = regionClasses.getContext('2d', { willReadFrequently: true });
-  const image = $('#source-image');
-  const imageWrap = $('#canvas-wrap');
-  const REGION_COLORS = {
-    uncertain: 'rgba(220,0,60,0.72)',
-    uncertainty: 'rgba(220,0,60,0.72)', // alias
-    unrestorable: 'rgba(180,0,40,0.85)',
-  };
+const $ = (id) => document.getElementById(id);
 
-  const invoke = (method, ...args) => new Promise((resolve, reject) => {
-    if (!state.bridge || !state.bridge[method]) return reject(new Error('桌面服务尚未连接。'));
-    state.bridge[method](...args, result => {
-      try {
-        const parsed = typeof result === 'string' ? JSON.parse(result) : result;
-        if (parsed?.error) reject(new Error(parsed.error)); else resolve(parsed);
-      } catch (error) { reject(error); }
-    });
+const state = {
+  bridge: null,
+  data: null,
+  mode: 'original',
+  images: {},
+  brush: { key: 'dense_pits', color: '#14b496', size: 18, eraser: false },
+  paintDirty: false,
+  eraseDirty: false,
+  awaitingPaintMerge: false,
+  painting: false,
+  display: { x: 0, y: 0, w: 0, h: 0, scale: 1 },
+  natural: { w: 0, h: 0 },
+  compare: 50,
+};
+
+function toast(message) {
+  $('status-text').textContent = message || '';
+}
+
+function setProgress(message, pct) {
+  $('progress-fill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (message) toast(message);
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    if (!url) return resolve(null);
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
   });
-  const toast = (text) => {
-    const node = $('#toast'); node.textContent = text; node.classList.remove('hidden');
-    clearTimeout(state.toastTimer); state.toastTimer = setTimeout(() => node.classList.add('hidden'), 3200);
-  };
-  const setBusy = (value) => {
-    state.running = value;
-    document.body.classList.toggle('busy', value);
-    $('[data-action="run-repair"]').disabled = value || !state.image || !maskHasPixels();
-    $$('[data-action="open-image"], [data-action="load-demo"]').forEach(button => { button.disabled = value; });
-    $$('.history-item').forEach(item => { item.disabled = value; });
-  };
-  const maskHasPixels = () => {
-    if (!canvas.width || !canvas.height) return false;
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
-    return false;
-  };
-  const notifyError = (error) => toast(error?.message || String(error));
-  const AUTO_HINT = '由本地 Qwen 自动识别缺损、生成掩膜并规划保守修复；结果仍需人工复核。';
-  const AUTO_HINT_PRO = 'AI 会列出疑似缺损。核对选区、选择修补方案，再逐项或批量运行。';
-  const isProfessional = () => Boolean($('#professional-step')?.checked);
-  const currentWorkflow = () => (isProfessional() ? 'professional_step' : 'standard');
-  const isRegionTool = (tool) => tool === 'uncertain' || tool === 'uncertainty' || tool === 'unrestorable';
-  const regionPixelStats = () => {
-    const stats = { uncertain: false, unrestorable: false };
-    if (!regionClasses.width || !regionClasses.height) return stats;
-    const data = regionClassCtx.getImageData(0, 0, regionClasses.width, regionClasses.height).data;
-    for (let i = 0; i < data.length; i += 4) {
-      const a = data[i + 3]; if (a < 40) continue;
-      if (data[i] > data[i + 2]) stats.unrestorable = true;
-      else stats.uncertain = true;
-      if (stats.uncertain && stats.unrestorable) break;
+}
+
+async function hydrateImages(files) {
+  const keys = ['original', 'current', 'damage_color', 'damage_overlay', 'restored', 'enhanced', 'diff_restored', 'diff_enhanced', 'diff_vs_previous'];
+  const next = { ...state.images };
+  await Promise.all(keys.map(async (key) => {
+    if (files && files[key]) next[key] = await loadImage(files[key]);
+  }));
+  state.images = next;
+  const base = next.original;
+  if (base) {
+    state.natural = { w: base.naturalWidth, h: base.naturalHeight };
+    $('empty').hidden = true;
+    ensurePaintCanvas();
+  }
+}
+
+function resultImage() {
+  return state.images.current || state.images.enhanced || state.images.restored || null;
+}
+
+function visibleImage() {
+  const imgs = state.images;
+  switch (state.mode) {
+    case 'damage': return imgs.damage_color || imgs.original;
+    case 'overlay': return imgs.damage_overlay || imgs.original;
+    case 'result': return resultImage() || imgs.original;
+    case 'diff': return imgs.diff_vs_previous || imgs.diff_enhanced || imgs.diff_restored || imgs.original;
+    default: return imgs.original;
+  }
+}
+
+function fitRect(nw, nh, vw, vh) {
+  const scale = Math.min(vw / nw, vh / nh);
+  const w = Math.max(1, Math.round(nw * scale));
+  const h = Math.max(1, Math.round(nh * scale));
+  const x = Math.round((vw - w) / 2);
+  const y = Math.round((vh - h) / 2);
+  return { x, y, w, h, scale };
+}
+
+function layoutCanvases() {
+  const viewport = $('viewport');
+  const wrap = $('canvas-wrap');
+  const view = $('view');
+  const paint = $('paint');
+  const nw = state.natural.w || 1;
+  const nh = state.natural.h || 1;
+  const rect = viewport.getBoundingClientRect();
+  const pad = 16;
+  const fitted = fitRect(nw, nh, Math.max(40, rect.width - pad), Math.max(40, rect.height - pad));
+  state.display = fitted;
+  if (view.width !== fitted.w || view.height !== fitted.h) {
+    view.width = fitted.w;
+    view.height = fitted.h;
+  }
+  if (paint.width !== fitted.w || paint.height !== fitted.h) {
+    paint.width = fitted.w;
+    paint.height = fitted.h;
+  }
+  view.style.width = paint.style.width = fitted.w + 'px';
+  view.style.height = paint.style.height = fitted.h + 'px';
+  wrap.style.width = '100%';
+  wrap.style.height = '100%';
+}
+
+function redrawPaintOverlay() {
+  const paint = $('paint');
+  if (!paint) return;
+  const ctx = paint.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, paint.width, paint.height);
+  const canPaint = ['damage', 'overlay', 'original', 'result'].includes(state.mode);
+  if (!canPaint) return;
+  if (state.paintFull && state.paintFull.width) {
+    ctx.drawImage(state.paintFull, 0, 0, paint.width, paint.height);
+  }
+  if (state.paintErase && state.paintErase.width) {
+    const tmp = document.createElement('canvas');
+    tmp.width = paint.width;
+    tmp.height = paint.height;
+    const tctx = tmp.getContext('2d');
+    tctx.drawImage(state.paintErase, 0, 0, tmp.width, tmp.height);
+    tctx.globalCompositeOperation = 'source-in';
+    tctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    tctx.fillRect(0, 0, tmp.width, tmp.height);
+    ctx.drawImage(tmp, 0, 0);
+  }
+}
+
+function draw() {
+  const original = state.images.original;
+  if (!original) return;
+  layoutCanvases();
+  const view = $('view');
+  const ctx = view.getContext('2d');
+  ctx.clearRect(0, 0, view.width, view.height);
+  if (state.mode === 'compare' && resultImage()) {
+    const result = resultImage();
+    const ratio = state.compare / 100;
+    const cut = Math.round(view.width * ratio);
+    ctx.drawImage(original, 0, 0, original.naturalWidth, original.naturalHeight, 0, 0, view.width, view.height);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cut, 0, view.width - cut, view.height);
+    ctx.clip();
+    ctx.drawImage(result, 0, 0, result.naturalWidth, result.naturalHeight, 0, 0, view.width, view.height);
+    ctx.restore();
+    const swipe = $('swipe');
+    swipe.hidden = false;
+    const wrap = $('canvas-wrap').getBoundingClientRect();
+    const canvasBox = view.getBoundingClientRect();
+    swipe.style.left = (canvasBox.left - wrap.left + cut) + 'px';
+    swipe.style.top = (canvasBox.top - wrap.top) + 'px';
+    swipe.style.height = view.height + 'px';
+  } else {
+    $('swipe').hidden = true;
+    const img = visibleImage();
+    if (img) ctx.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, 0, 0, view.width, view.height);
+  }
+  const canPaint = ['damage', 'overlay', 'original', 'result'].includes(state.mode);
+  $('paint').classList.toggle('drawing', canPaint);
+  redrawPaintOverlay();
+}
+
+function ensureLayer(name) {
+  if (!state[name]) state[name] = document.createElement('canvas');
+  if (state.natural.w && (state[name].width !== state.natural.w || state[name].height !== state.natural.h)) {
+    state[name].width = state.natural.w;
+    state[name].height = state.natural.h;
+  }
+  return state[name];
+}
+
+function ensurePaintCanvas() {
+  ensureLayer('paintFull');
+  ensureLayer('paintErase');
+}
+
+function imageCoords(event) {
+  const box = $('view').getBoundingClientRect();
+  const x = (event.clientX - box.left) / box.width * state.natural.w;
+  const y = (event.clientY - box.top) / box.height * state.natural.h;
+  return { x, y };
+}
+
+function stampCircle(ctx, x, y, radius, color, op) {
+  ctx.save();
+  ctx.globalCompositeOperation = op;
+  ctx.beginPath();
+  ctx.fillStyle = color;
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function stampBrush(x, y) {
+  ensurePaintCanvas();
+  const r = state.brush.size / 2;
+  if (state.brush.eraser) {
+    stampCircle(state.paintFull.getContext('2d'), x, y, r, '#000', 'destination-out');
+    stampCircle(state.paintErase.getContext('2d'), x, y, r, '#fff', 'source-over');
+    state.eraseDirty = true;
+  } else {
+    stampCircle(state.paintFull.getContext('2d'), x, y, r, state.brush.color, 'source-over');
+    stampCircle(state.paintErase.getContext('2d'), x, y, r, '#000', 'destination-out');
+    state.paintDirty = true;
+  }
+  redrawPaintOverlay();
+}
+
+function bindPaint() {
+  const paint = $('paint');
+  paint.addEventListener('pointerdown', (event) => {
+    if (!$('paint').classList.contains('drawing')) return;
+    state.painting = true;
+    paint.setPointerCapture(event.pointerId);
+    const pt = imageCoords(event);
+    stampBrush(pt.x, pt.y);
+    state.last = pt;
+  });
+  paint.addEventListener('pointermove', (event) => {
+    if (!state.painting) return;
+    const pt = imageCoords(event);
+    const steps = Math.max(1, Math.hypot(pt.x - state.last.x, pt.y - state.last.y) / 4);
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      stampBrush(state.last.x + (pt.x - state.last.x) * t, state.last.y + (pt.y - state.last.y) * t);
     }
-    return stats;
-  };
-  const hasUnrestorableRegions = () => regionPixelStats().unrestorable;
-  const hasUncertainRegions = () => regionPixelStats().uncertain;
-  const selectedDecision = () => {
-    const node = document.querySelector('input[name="review-decision"]:checked');
-    return node ? node.value : '';
-  };
+    state.last = pt;
+  });
+  const stop = () => { state.painting = false; };
+  paint.addEventListener('pointerup', stop);
+  paint.addEventListener('pointercancel', stop);
+}
 
-  const setAutoStatus = (text) => {
-    const fallback = isProfessional() ? AUTO_HINT_PRO : AUTO_HINT;
-    $('#auto-status').textContent = text || fallback;
-  };
-  const syncRegionUi = () => {
-    const on = isProfessional();
-    const regions = regionPixelStats();
-    const force = $('#force-override')?.closest('label');
-    const showForce = on && regions.uncertain;
-    if (force) force.style.display = showForce ? '' : 'none';
-    const reason = $('#force-override-reason');
-    if (reason) reason.classList.toggle('hidden', !(showForce && $('#force-override')?.checked));
-    const runBtn = $('[data-action="run-repair"]');
-    if (runBtn) runBtn.disabled = state.running || !state.image || !maskHasPixels() || (on && regions.unrestorable);
-  };
-  const syncProfessionalUi = () => {
-    const on = isProfessional();
-    const autoBtn = $('[data-action="auto-restore"]');
-    if (autoBtn) autoBtn.textContent = 'AI 分析缺损与文化线索';
-    setAutoStatus();
-    const note = $('#professional-note');
-    if (note) note.style.opacity = on ? '1' : '.72';
-    const mode = $('#repair-mode')?.value || 'conservative';
-    const generative = Boolean($('#allow-generative-attempt')?.checked);
-    // Enhanced and ordinary speculative both re-check these flags at runtime.
-    // Hiding them leaves a job that cannot be confirmed, or one that is created
-    // and then rejected before it runs.
-    const needsRisk = generative || mode === 'enhanced' || mode === 'speculative';
-    const needsEnhanced = mode === 'enhanced';
-    const needsMaskGate = on || needsRisk;
-    const riskAck = $('#risk-ack')?.closest('label');
-    if (riskAck) riskAck.style.display = needsRisk ? '' : 'none';
-    const allowEnhanced = $('#allow-enhanced')?.closest('label');
-    if (allowEnhanced) allowEnhanced.style.display = needsEnhanced ? '' : 'none';
-    const maskGate = $('#mask-gate-confirmed')?.closest('label');
-    if (maskGate) maskGate.style.display = needsMaskGate ? '' : 'none';
-    syncRegionUi();
-  };
-  const fileUrl = (value) => value || '';
-
-  function showPage(page) {
-    $$('.page').forEach(item => {
-      const active = item.id === `page-${page}`;
-      item.classList.toggle('active', active);
-      item.classList.toggle('hidden', !active);
+function renderLegend(items) {
+  const root = $('legend');
+  const types = $('brush-types');
+  root.innerHTML = '';
+  types.innerHTML = '';
+  (items || []).forEach((item) => {
+    const span = document.createElement('span');
+    span.innerHTML = `<i style="background:${item.color}"></i>${item.name}`;
+    root.appendChild(span);
+    if (item.key === 'none') return;
+    const btn = document.createElement('button');
+    btn.innerHTML = `<span class="swatch" style="background:${item.color}"></span>${item.name}`;
+    if (item.key === state.brush.key && !state.brush.eraser) btn.classList.add('active');
+    btn.addEventListener('click', () => {
+      state.brush.key = item.key;
+      state.brush.color = item.color;
+      state.brush.eraser = false;
+      renderLegend(items);
     });
-    $$('.nav-item[data-page]').forEach(item => item.classList.toggle('active', item.dataset.page === page));
-    const title = { workbench: '修复工作台', tools: '工具与评测', history: '历史记录' }[page];
-    $('#page-title').textContent = title;
-    if (page === 'history') renderHistory();
-  }
+    types.appendChild(btn);
+  });
+}
 
-  function showView(view) {
-    $$('.view-tab').forEach(item => item.classList.toggle('active', item.dataset.view === view));
-    $('#edit-view').classList.toggle('active', view === 'edit');
-    $('#results-view').classList.toggle('active', view === 'results');
-    if (view === 'results') requestAnimationFrame(layoutComparison);
+function renderAdvice(data) {
+  const plan = data.plan || {};
+  const advice = data.color_advice || {};
+  const lines = [];
+  if (plan.evaluation) lines.push(plan.evaluation);
+  if (plan.steps_text && plan.steps_text.length) lines.push(plan.steps_text.join('\n'));
+  else if (advice.note) lines.push(advice.note);
+  if (plan.color && plan.color.note) lines.push(plan.color.note);
+  if (plan.warnings && plan.warnings.length) lines.push(plan.warnings.join('\n'));
+  if (data.detect_meta && data.detect_meta.vision_error) lines.push(data.detect_meta.vision_error);
+  if (data.restore_meta && data.restore_meta.api_fallback) lines.push(data.restore_meta.api_fallback);
+  if (!lines.length) {
+    const stats = data.stats || {};
+    const parts = Object.values(stats).map((s) => `${s.name} ${(s.fraction * 100).toFixed(2)}%`);
+    $('advice').textContent = parts.length ? ('已识别：' + parts.join('，') + '。可生成修复建议。') : '识别缺损后，这里会给出分类修复流程和色彩增强建议。';
+    return;
   }
-
-  function setTool(tool) {
-    state.tool = tool;
-    $$('.tool-button').forEach(item => item.classList.toggle('active', item.dataset.tool === tool));
-    canvas.classList.toggle('sam-point', tool === 'sam-point');
-    canvas.classList.toggle('sam-box', tool === 'sam-box');
-    canvas.classList.toggle('eraser', tool === 'eraser');
-    $('#mask-status').textContent = tool === 'sam-point' ? '左键添加前景点，右键添加背景点' :
-      tool === 'sam-box' ? '在图像上拖动框选目标' :
-      tool === 'uncertain' || tool === 'uncertainty' ? '红色：不确定区（默认禁修，须强制放行才可保守）' :
-      tool === 'unrestorable' ? '深红：不可复原区（禁止任何像素修复）' :
-      tool === 'eraser' ? '橡皮：同时清除可修掩膜与标红区' :
-      '琥珀/红：可修露底选区（仅保守）';
+  $('advice').textContent = lines.join('\n\n');
+  if (advice.strength != null) {
+    $('color-strength').value = Math.round(advice.strength * 100);
+    $('color-strength-val').textContent = Number(advice.strength).toFixed(2);
   }
+  if (plan.color && plan.color.strength != null) {
+    $('color-strength').value = Math.round(plan.color.strength * 100);
+    $('color-strength-val').textContent = Number(plan.color.strength).toFixed(2);
+  }
+  $('color-hint').textContent = (advice.note || plan.color?.note || '对照片做数字色彩增强，不是历史色彩还原。');
+}
 
-  function updateCanvasSize() {
-    if (!state.image || !image.naturalWidth) return;
-    imageWrap.style.transform = `scale(${state.zoom})`;
-    requestAnimationFrame(() => {
-      canvas.style.width = `${image.clientWidth}px`;
-      canvas.style.height = `${image.clientHeight}px`;
-      if (regionCanvas) {
-        regionCanvas.style.width = `${image.clientWidth}px`;
-        regionCanvas.style.height = `${image.clientHeight}px`;
+function setMode(mode) {
+  state.mode = mode;
+  document.querySelectorAll('#modes button').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  $('compare-tools').hidden = mode !== 'compare';
+  draw();
+}
+
+async function applyState(raw) {
+  const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  state.data = data;
+  await hydrateImages(data.files || {});
+  renderLegend(data.legend || []);
+  renderAdvice(data);
+  const status = data.settings || {};
+  $('api-status').textContent = status.deepseek_ready
+    ? `DeepSeek 已配置。视觉模型 ${status.deepseek_vision_model}（只出文本，不能生图）。`
+    : '尚未配置 DeepSeek key。本地检测、分类修复、色彩增强和拖动对比仍可使用。';
+  const cycle = Number(data.cycle || 0);
+  const src = cycle === 0 ? '最初原图' : `第 ${cycle} 轮修复后的当前图`;
+  const undo = data.can_undo ? '可以「撤销上一步」回到上一轮。' : '';
+  const next = data.labels_applied
+    ? `再点「识别当前图」或「一键修复」，会在当前结果上开始第 ${cycle + 1} 轮。`
+    : (data.has_labels ? '当前缺损图尚未用于修复，可先看建议再修复。' : '可先识别当前图上的缺损。');
+  $('round-status').textContent = `已完成 ${cycle} 轮修复。下一次识别对象：${src}。拖动对比始终对照最初原图。${next}${undo}`;
+  updateAutoStatus(data);
+  if (!data.has_image) {
+    $('empty').hidden = false;
+  }
+  if (state.awaitingPaintMerge) {
+    state.awaitingPaintMerge = false;
+    clearPaint();
+    if (!['damage', 'overlay'].includes(state.mode)) {
+      state.mode = 'damage';
+      document.querySelectorAll('#modes button').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.mode === 'damage');
+      });
+      if ($('compare-tools')) $('compare-tools').hidden = true;
+    }
+  }
+  draw();
+}
+
+const AUTO_ROUNDS_MIN = 1;
+const AUTO_ROUNDS_MAX = 20;
+const AUTO_ROUNDS_DEFAULT = 10;
+
+function autoIterateLabel(n) {
+  return `AI 自动修复 ${n} 次`;
+}
+
+function syncAutoIterateCopy(n) {
+  const rounds = n || AUTO_ROUNDS_DEFAULT;
+  const hint = $('auto-iterate-hint');
+  if (hint) {
+    hint.textContent = `一键连续跑 ${rounds} 轮「API 视觉识别 + 本机模型修复」，中间不用手画，也不用每轮确认。DeepSeek 只负责看图和建议，不能生成修补像素；每轮像素修补仍走本机路由（壁画纹理网 / LaMa / NS 等）。某轮 API 失败会提示并回退本地识别，然后继续。色彩增强默认只在所选轮次的最后一轮（第 ${rounds} 轮）做。可随时停止，也可撤销或恢复最初原图。`;
+  }
+  const btn = $('btn-auto-10');
+  if (btn) btn.textContent = autoIterateLabel(rounds);
+}
+
+function chosenOrDefaultRounds() {
+  const input = $('auto-rounds');
+  const raw = input ? String(input.value).trim() : '';
+  if (raw === '') return AUTO_ROUNDS_DEFAULT;
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n) || n < AUTO_ROUNDS_MIN) return AUTO_ROUNDS_DEFAULT;
+  return Math.min(AUTO_ROUNDS_MAX, n);
+}
+
+/** Read and normalize the round-count control. Returns a valid N, or null if rejected (< 1). */
+function readAutoRounds({ notifyInvalid = false } = {}) {
+  const input = $('auto-rounds');
+  const raw = input ? String(input.value).trim() : '';
+  if (raw === '') {
+    if (input) input.value = String(AUTO_ROUNDS_DEFAULT);
+    syncAutoIterateCopy(AUTO_ROUNDS_DEFAULT);
+    if (notifyInvalid) toast('未填写轮次，将按默认 10 次开始。');
+    return AUTO_ROUNDS_DEFAULT;
+  }
+  if (!/^-?\d+$/.test(raw)) {
+    if (input) input.value = String(AUTO_ROUNDS_DEFAULT);
+    syncAutoIterateCopy(AUTO_ROUNDS_DEFAULT);
+    if (notifyInvalid) toast('请输入 1 到 20 的整数轮次，已改回默认 10。');
+    return AUTO_ROUNDS_DEFAULT;
+  }
+  const n = parseInt(raw, 10);
+  if (n < AUTO_ROUNDS_MIN) {
+    if (notifyInvalid) toast('轮次至少为 1，请重新填写后再开始。');
+    return null;
+  }
+  if (n > AUTO_ROUNDS_MAX) {
+    if (input) input.value = String(AUTO_ROUNDS_MAX);
+    syncAutoIterateCopy(AUTO_ROUNDS_MAX);
+    if (notifyInvalid) toast('轮次最多 20，已改为 20，以免一次跑太久。');
+    return AUTO_ROUNDS_MAX;
+  }
+  if (input) input.value = String(n);
+  syncAutoIterateCopy(n);
+  return n;
+}
+
+function updateAutoStatus(data) {
+  const box = $('auto-status');
+  if (!box) return;
+  const auto = data.auto_iterate || {};
+  const running = !!auto.active;
+  setAutoRunning(running);
+  const n = auto.total || chosenOrDefaultRounds();
+  if (running) {
+    const i = auto.round || 0;
+    box.textContent = auto.status || `AI 自动修复进行中：${i}/${n}。`;
+    return;
+  }
+  if (auto.cancelled) {
+    box.textContent = auto.status || '自动修复已停止。';
+    return;
+  }
+  if (auto.status) {
+    box.textContent = auto.status;
+    return;
+  }
+  if (!data.has_image) {
+    box.textContent = `请先打开一张图像，再开始 AI 自动修复 ${n} 次。`;
+    return;
+  }
+  box.textContent = `尚未开始自动修复。点按钮后将连续跑 ${n} 轮 API 识别 + 本机修复；色彩增强默认只在所选轮次的最后一轮（第 ${n} 轮）。`;
+}
+
+function setAutoRunning(running) {
+  const start = $('btn-auto-10');
+  const stop = $('btn-auto-stop');
+  const rounds = $('auto-rounds');
+  if (start) start.disabled = !!running;
+  if (stop) stop.disabled = !running;
+  if (rounds) rounds.disabled = !!running;
+}
+
+function startAutoIterate() {
+  if (!state.bridge) return;
+  const hasImage = !!(state.data && state.data.has_image) || !!state.images.original;
+  const preview = chosenOrDefaultRounds();
+  if (!hasImage) {
+    toast(`请先打开一张图像，再开始「AI 自动修复 ${preview} 次」。`);
+    const box = $('auto-status');
+    if (box) box.textContent = '还没有打开图像。请先点「打开图像」或「示例坐佛图」。';
+    return;
+  }
+  const n = readAutoRounds({ notifyInvalid: true });
+  if (n == null) return;
+  if (!mergePaintIfDirty()) return;
+  setAutoRunning(true);
+  if ($('auto-status')) $('auto-status').textContent = `准备开始：第 1/${n} 轮…`;
+  setMode('result');
+  state.bridge.autoIterate(n);
+}
+
+function layerToDataUrl(canvas, { invertWhite = false } = {}) {
+  const out = document.createElement('canvas');
+  out.width = state.natural.w || canvas.width;
+  out.height = state.natural.h || canvas.height;
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, out.width, out.height);
+  if (!canvas) return out.toDataURL('image/png');
+  if (invertWhite) {
+    const tmp = document.createElement('canvas');
+    tmp.width = out.width;
+    tmp.height = out.height;
+    const tctx = tmp.getContext('2d');
+    tctx.drawImage(canvas, 0, 0);
+    tctx.globalCompositeOperation = 'source-in';
+    tctx.fillStyle = '#fff';
+    tctx.fillRect(0, 0, tmp.width, tmp.height);
+    ctx.drawImage(tmp, 0, 0);
+  } else {
+    ctx.drawImage(canvas, 0, 0);
+  }
+  return out.toDataURL('image/png');
+}
+
+function exportStrokeMap() {
+  ensurePaintCanvas();
+  // Only the new class strokes, composited on black. Do not send the existing damage map.
+  return layerToDataUrl(state.paintFull);
+}
+
+function exportEraseMask() {
+  ensurePaintCanvas();
+  return layerToDataUrl(state.paintErase, { invertWhite: true });
+}
+
+function clearPaint() {
+  ensurePaintCanvas();
+  if (state.paintFull) {
+    state.paintFull.getContext('2d').clearRect(0, 0, state.paintFull.width, state.paintFull.height);
+  }
+  if (state.paintErase) {
+    state.paintErase.getContext('2d').clearRect(0, 0, state.paintErase.width, state.paintErase.height);
+  }
+  state.paintDirty = false;
+  state.eraseDirty = false;
+  const paint = $('paint');
+  if (paint) paint.getContext('2d').clearRect(0, 0, paint.width, paint.height);
+}
+
+function mergePaintIfDirty() {
+  if (!state.bridge) return true;
+  const hasImage = !!(state.data && state.data.has_image) || !!state.images.original;
+  if (!hasImage) return true;
+  ensurePaintCanvas();
+  if (!state.paintDirty && !state.eraseDirty) return true;
+  const paintUrl = state.paintDirty ? exportStrokeMap() : '';
+  const eraseUrl = state.eraseDirty ? exportEraseMask() : '';
+  state.awaitingPaintMerge = true;
+  const ok = state.bridge.applyPaintedMask(paintUrl, 'merge', eraseUrl);
+  if (ok === false) return false;
+  toast('已先把笔迹合并进缺损图，再继续。');
+  return true;
+}
+
+function applyPaintToDamageMap() {
+  if (!state.bridge) {
+    toast('请通过 start.ps1 启动桌面应用（需要 Qt WebChannel）。');
+    return;
+  }
+  const hasImage = !!(state.data && state.data.has_image) || !!state.images.original;
+  if (!hasImage) {
+    toast('请先打开一张图像，再手绘并合并到缺损图。');
+    return;
+  }
+  ensurePaintCanvas();
+  if (!state.paintDirty && !state.eraseDirty) {
+    toast('还没有新的笔迹可合并。请先选择缺损类型在图上涂抹，或用橡皮涂掉要清除的区域。');
+    return;
+  }
+  const paintUrl = state.paintDirty ? exportStrokeMap() : '';
+  const eraseUrl = state.eraseDirty ? exportEraseMask() : '';
+  state.awaitingPaintMerge = true;
+  state.bridge.applyPaintedMask(paintUrl, 'merge', eraseUrl);
+}
+
+function bindUi() {
+  $('btn-open').onclick = () => state.bridge.openImage();
+  $('btn-sample').onclick = () => state.bridge.loadSample();
+  $('btn-export').onclick = () => state.bridge.exportImage();
+  $('btn-settings').onclick = () => { $('modal').hidden = false; };
+  $('btn-close-api').onclick = () => { $('modal').hidden = true; };
+  $('btn-save-api').onclick = () => {
+    state.bridge.saveApiSettings(
+      $('set-provider').value,
+      $('set-key').value,
+      $('set-base').value,
+      $('set-model').value,
+    );
+    $('set-key').value = '';
+    $('modal').hidden = true;
+  };
+  $('btn-detect').onclick = () => {
+    if (!mergePaintIfDirty()) return;
+    state.bridge.detect($('use-api').checked, Number($('detect-strength').value) / 100);
+  };
+  $('btn-propose').onclick = () => {
+    if (!mergePaintIfDirty()) return;
+    state.bridge.propose($('use-api').checked);
+  };
+  $('btn-oneclick').onclick = () => {
+    if (!mergePaintIfDirty()) return;
+    state.bridge.oneClick($('use-api').checked, $('do-color').checked, Number($('detect-strength').value) / 100);
+  };
+  $('btn-local').onclick = () => {
+    if (!mergePaintIfDirty()) return;
+    state.bridge.restore('local');
+  };
+  $('btn-api').onclick = () => {
+    if (!mergePaintIfDirty()) return;
+    state.bridge.restore('api');
+  };
+  $('btn-enhance').onclick = () => state.bridge.enhance(Number($('color-strength').value) / 100);
+  $('btn-undo-color').onclick = () => state.bridge.undo();
+  if ($('btn-undo')) $('btn-undo').onclick = () => state.bridge.undo();
+  if ($('btn-auto-10')) $('btn-auto-10').onclick = startAutoIterate;
+  if ($('auto-rounds')) {
+    $('auto-rounds').addEventListener('input', () => {
+      const n = chosenOrDefaultRounds();
+      syncAutoIterateCopy(n);
+      const box = $('auto-status');
+      const auto = (state.data && state.data.auto_iterate) || {};
+      if (box && !auto.active && !auto.status && !auto.cancelled) {
+        const hasImage = !!(state.data && state.data.has_image) || !!state.images.original;
+        if (!hasImage) {
+          box.textContent = `请先打开一张图像，再开始 AI 自动修复 ${n} 次。`;
+        } else {
+          box.textContent = `尚未开始自动修复。点按钮后将连续跑 ${n} 轮 API 识别 + 本机修复；色彩增强默认只在所选轮次的最后一轮（第 ${n} 轮）。`;
+        }
       }
-      $('#mask-status').textContent = `掩膜 ${Math.round(maskFraction() * 10000) / 100}% · ${state.image.width} × ${state.image.height}`;
     });
-  }
-
-  function maskFraction() {
-    if (!canvas.width || !canvas.height) return 0;
-    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    let count = 0;
-    for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 0) count++;
-    return count / (canvas.width * canvas.height);
-  }
-
-  function drawStroke(context, stroke, color, operation = 'source-over') {
-    if (!stroke.points.length) return;
-    context.save();
-    context.globalCompositeOperation = operation;
-    context.strokeStyle = color; context.fillStyle = color;
-    context.lineCap = 'round'; context.lineJoin = 'round'; context.lineWidth = stroke.size;
-    if (stroke.points.length === 1) {
-      context.beginPath(); context.arc(stroke.points[0][0], stroke.points[0][1], stroke.size / 2, 0, Math.PI * 2); context.fill();
-    } else {
-      context.beginPath(); context.moveTo(...stroke.points[0]);
-      stroke.points.slice(1).forEach(point => context.lineTo(...point)); context.stroke();
-    }
-    context.restore();
-  }
-
-  function paintStroke(stroke) {
-    if (isRegionTool(stroke.tool)) {
-      if (regionCtx) drawStroke(regionCtx, stroke, REGION_COLORS[stroke.tool]);
-      drawStroke(regionClassCtx, stroke, stroke.tool === 'unrestorable' ? '#ff0000' : '#0000ff');
-      return;
-    }
-    const operation = stroke.tool === 'eraser' ? 'destination-out' : 'source-over';
-    drawStroke(ctx, stroke, '#f5a623', operation);
-    if (stroke.tool === 'eraser') {
-      if (regionCtx) drawStroke(regionCtx, stroke, '#000000', operation);
-      drawStroke(regionClassCtx, stroke, '#000000', operation);
-    }
-  }
-
-  function redrawMask() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (regionCtx) regionCtx.clearRect(0, 0, regionCanvas.width, regionCanvas.height);
-    regionClassCtx.clearRect(0, 0, regionClasses.width, regionClasses.height);
-    if (state.baseMask) ctx.drawImage(state.baseMask, 0, 0, canvas.width, canvas.height);
-    // Replay both kinds in creation order so erasing and undo affect all layers.
-    let maskIndex = 0, regionIndex = 0;
-    state.strokeOrder.forEach(kind => paintStroke(kind === 'region'
-      ? state.regionStrokes[regionIndex++] : state.maskStrokes[maskIndex++]));
-    if (state.currentStroke) paintStroke(state.currentStroke);
-    state.maskDirty = true;
-    $('#mask-fraction').textContent = `${Math.round(maskFraction() * 10000) / 100}%`;
-    setBusy(state.running);
-    syncRegionUi();
-  }
-
-  function pointAt(event) {
-    const rect = canvas.getBoundingClientRect();
-    return [(event.clientX - rect.left) * canvas.width / rect.width,
-            (event.clientY - rect.top) * canvas.height / rect.height];
-  }
-
-
-  function loadImage(record) {
-    clearDamageHighlight(); hideModal('damage-modal'); hideModal('triple-modal');
-    state.triple = { largeJobId: null, fullJobId: null };
-    state.batchJobIds = [];
-    renderBatchJobs([]);
-    regionClassCtx.clearRect(0, 0, regionClasses.width, regionClasses.height);
-    state.damageDrawMode = false; state.damageDraw = null;
-    $('#canvas-wrap')?.classList.remove('damage-drawing');
-    if (!record) {
-      state.keepEmpty = true;
-      state.image = state.job = state.candidate = state.proposal = null;
-      state.registration = null; state.references = []; state.selectedReference = null;
-      state.damageItems = []; state.selectedDamage = null;
-      $('#mask-gate-confirmed').checked = false;
-      $('#culture-summary').classList.add('hidden');
-      state.maskStrokes = []; state.regionStrokes = []; state.strokeOrder = []; state.currentStroke = null; state.baseMask = null; state.maskDirty = false;
-      state.proposalIds = [];
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (regionCtx) regionCtx.clearRect(0, 0, regionCanvas.width, regionCanvas.height);
-      image.removeAttribute('src'); imageWrap.classList.add('hidden'); $('#empty-state').classList.remove('hidden');
-      $('#image-name').textContent = '导入壁画图像'; $('#image-meta').textContent = '选择本地图片开始';
-      $('#candidate-count').textContent = '0'; $('#mask-fraction').textContent = '';
-      $('#job-status').textContent = '尚未开始'; $('#job-progress').style.width = '0%';
-      $('#job-percent').textContent = '0%';
-      $('#progress-estimate').textContent = '等待任务';
-      $('[data-action="run-repair"]').disabled = true;
-      $('[data-action="save-result"]').disabled = true;
-      $('[data-action="select-candidate"]').disabled = true;
-      $('[data-action="export-archive"]').disabled = true;
-      renderDamage();
-      state.autoBusy = false; setAutoStatus(AUTO_HINT);
-      $('#candidate-strip').innerHTML = '<div class="empty-inline">修复候选会显示在这里</div>';
-      $('#comparison-stage').innerHTML = '<div class="empty-inline">选择候选查看结果</div>';
-      $('#event-log').innerHTML = '<div class="empty-log">完成掩膜后生成候选。</div>';
-      return Promise.resolve();
-    }
-    state.keepEmpty = false;
-    state.image = record; state.job = null; state.candidate = null; state.proposal = null;
-    state.registration = null; state.references = []; state.selectedReference = null;
-    state.damageItems = []; state.selectedDamage = null;
-    $('#mask-gate-confirmed').checked = false;
-    $('#culture-summary').classList.add('hidden');
-    state.maskStrokes = []; state.regionStrokes = []; state.strokeOrder = []; state.currentStroke = null; state.baseMask = null; state.maskDirty = false;
-    if (regionCtx) regionCtx.clearRect(0, 0, regionCanvas.width || 0, regionCanvas.height || 0);
-    state.zoom = 1; state.promptPoints = []; state.promptLabels = []; state.promptBox = null;
-    $('#image-name').textContent = record.name;
-    $('#image-meta').textContent = `${record.width} × ${record.height} · 原始文件已归档`;
-    $('#empty-state').classList.add('hidden'); imageWrap.classList.remove('hidden');
-    state.autoBusy = false; setAutoStatus(AUTO_HINT);
-    renderDamage();
-    $('#candidate-strip').innerHTML = '<div class="empty-inline">修复候选会显示在这里</div>';
-    $('#comparison-stage').innerHTML = '<div class="empty-inline">选择候选查看结果</div>';
-    $('#candidate-count').textContent = '0';
-    $('#job-status').textContent = '尚未开始'; $('#job-progress').style.width = '0%';
-    $('#job-percent').textContent = '0%';
-    $('#progress-estimate').textContent = '等待任务';
-    $('#event-log').innerHTML = '<div class="empty-log">完成掩膜后生成候选。</div>';
-    $('#mask-fraction').textContent = '';
-    $('[data-action="save-result"]').disabled = true;
-    $('[data-action="select-candidate"]').disabled = true;
-    $('[data-action="export-archive"]').disabled = true;
-    state.proposalIds = [];
-    showView('edit'); showPage('workbench');
-    invoke('setCurrentImage', record.id).catch(() => {});
-    return new Promise(resolve => {
-      image.onload = () => {
-        canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
-        regionClasses.width = image.naturalWidth; regionClasses.height = image.naturalHeight;
-        if (regionCanvas) { regionCanvas.width = image.naturalWidth; regionCanvas.height = image.naturalHeight; regionCtx.clearRect(0, 0, regionCanvas.width, regionCanvas.height); }
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        updateCanvasSize();
-        setBusy(state.running);
-        resolve();
-      };
-      image.onerror = () => { toast('图像无法载入。'); resolve(); };
-      image.src = fileUrl(record.file_url);
+    $('auto-rounds').addEventListener('change', () => {
+      const n = readAutoRounds({ notifyInvalid: false });
+      if (n != null) syncAutoIterateCopy(n);
     });
+    syncAutoIterateCopy(chosenOrDefaultRounds());
   }
-
-  // Backend masks are 8-bit grayscale PNGs (white = editable). Canvas masks are
-  // alpha-composited red overlays, so a plain drawImage() would make every pixel
-  // opaque and turn the editable area into the whole image. Rebuild the alpha
-  // channel from the luminance before it becomes baseMask.
-  function maskLayerFrom(source, width, height) {
-    const layer = document.createElement('canvas');
-    layer.width = width; layer.height = height;
-    const layerContext = layer.getContext('2d', { willReadFrequently: true });
-    layerContext.drawImage(source, 0, 0, width, height);
-    const sourceData = layerContext.getImageData(0, 0, width, height);
-    const target = layerContext.createImageData(width, height);
-    for (let i = 0; i < sourceData.data.length; i += 4) {
-      const alpha = sourceData.data[i + 3];
-      const luminance = (sourceData.data[i] + sourceData.data[i + 1] + sourceData.data[i + 2]) / 3;
-      const editable = alpha > 127 && luminance > 127;
-      target.data[i] = 216; target.data[i + 1] = 77; target.data[i + 2] = 69;
-      target.data[i + 3] = editable ? 255 : 0;
-    }
-    layerContext.putImageData(target, 0, 0);
-    return layer;
-  }
-
-  function installMaskFromSource(source) {
-    const width = canvas.width || source.naturalWidth || source.width;
-    const height = canvas.height || source.naturalHeight || source.height;
-    if (!width || !height) { toast('掩膜载入时画布尺寸未知，请重新载入图像。'); return; }
-    state.baseMask = maskLayerFrom(source, width, height);
-    $('#mask-gate-confirmed').checked = false;
-    state.maskStrokes = []; state.regionStrokes = []; state.strokeOrder = []; state.currentStroke = null; state.maskDirty = false;
-    redrawMask(); state.maskDirty = false;
-  }
-
-  function installMask(url, expectedJobId = null) {
-    const expectedImageId = state.image?.id;
-    return new Promise((resolve, reject) => {
-      const maskImage = new Image();
-      maskImage.onload = () => {
-        try {
-          if (state.image?.id === expectedImageId && (!expectedJobId || state.job?.id === expectedJobId)) installMaskFromSource(maskImage);
-          resolve();
-        }
-        catch (error) { reject(error); }
-      };
-      maskImage.onerror = () => { toast('掩膜读取失败。'); reject(new Error('掩膜读取失败。')); };
-      maskImage.src = url;
-    });
-  }
-
-  function showMaskFromBase64(data) {
-    const expectedImageId = state.image?.id;
-    return new Promise((resolve, reject) => {
-      const maskImage = new Image();
-      maskImage.onload = () => {
-        try {
-          if (state.image?.id === expectedImageId) installMaskFromSource(maskImage);
-          resolve();
-        }
-        catch (error) { reject(error); }
-      };
-      maskImage.onerror = () => { toast('掩膜读取失败。'); reject(new Error('掩膜读取失败。')); };
-      maskImage.src = `data:image/png;base64,${data}`;
-    });
-  }
-
-  function exportMaskBase64() {
-    const source = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const output = document.createElement('canvas'); output.width = canvas.width; output.height = canvas.height;
-    const target = output.getContext('2d'); const data = target.createImageData(canvas.width, canvas.height);
-    for (let i = 0; i < source.data.length; i += 4) {
-      const value = source.data[i + 3] > 0 ? 255 : 0;
-      data.data[i] = data.data[i + 1] = data.data[i + 2] = value; data.data[i + 3] = 255;
-    }
-    target.putImageData(data, 0, 0);
-    return output.toDataURL('image/png').split(',')[1];
-  }
-
-  async function openImage() {
-    if (state.running || state.autoBusy) return toast('任务或 AI 分析进行中，完成后再打开新图像。');
-    try { const record = await invoke('openImage'); if (record?.id) await loadImage(record); }
-    catch (error) { notifyError(error); }
-  }
-
-  async function createJob() {
-    if (!state.image || !maskHasPixels()) return toast('请先圈选需要修复的区域。');
-    if (state.autoBusy) return toast('AI 分析仍在运行，请完成后再启动修复。');
-    if (state.running) return toast('已有任务在执行，请等待完成或取消。');
-    const generative = Boolean($('#allow-generative-attempt')?.checked);
-    if (generative && !state.lastSnapshot?.models?.diffusion) {
-      return toast('AI 尝试性补全需要已安装扩散模型（models/sd-inpainting）。');
-    }
-    if (isProfessional()) {
-      if (!$('#mask-gate-confirmed')?.checked) return toast('专业分步：请勾选「已核对掩膜与依据」后再进入下一档。');
-      if ($('#evidence-level').value === 'observation') return toast('专业分步：observation 只可记录观察，不能执行修复。');
-      if (!generative && hasUnrestorableRegions()) return toast('存在不可复原红区：禁止任何像素修复，请只导出标注图与报告。');
-      if (!generative && hasUncertainRegions()) {
-        if ($('#evidence-level').value !== 'conservative' || $('#repair-mode').value !== 'conservative') {
-          return toast('不确定红区仅可在强制放行后做保守修补。');
-        }
-        if (!$('#force-override')?.checked) return toast('不确定红区须勾选「专家强制放行」并填写理由。');
-        if (!($('#force-override-reason')?.value || '').trim()) return toast('请填写强制放行理由。');
-      }
-      if (!generative && ($('#repair-mode').value === 'speculative' || $('#evidence-level').value === 'speculative')) {
-        if ($('#repair-mode').value !== 'speculative' || $('#evidence-level').value !== 'speculative') {
-          return toast('专业分步：推测须同时将修复模式与证据等级设为 speculative。');
-        }
-        if (!$('#risk-ack')?.checked) return toast('专业分步：推测性补全须勾选风险提示已知悉。');
-      }
-      if (!generative && ($('#repair-mode').value === 'enhanced' || $('#evidence-level').value === 'enhanced')) {
-        if ($('#repair-mode').value !== 'enhanced' || $('#evidence-level').value !== 'enhanced') {
-          return toast('专业分步：加强修复须同时将修复模式与证据等级设为 enhanced。');
-        }
-        if (!$('#allow-enhanced')?.checked) {
-          return toast('专业分步：加强修复须勾选「允许加强修复」。');
-        }
-        if (!$('#risk-ack')?.checked) {
-          return toast('专业分步：加强修复须勾选风险提示（文化边界）已知悉。');
-        }
-      }
-    }
-    if (generative && !$('#risk-ack')?.checked) {
-      return toast('AI 尝试性补全须勾选风险提示：结果是推测，不是历史原貌。');
-    }
-    if (!isProfessional() && !generative) {
-      const requestedMode = $('#repair-mode')?.value || 'conservative';
-      if (requestedMode === 'enhanced' || requestedMode === 'speculative') {
-        if (!$('#mask-gate-confirmed')?.checked) return toast('请勾选「已核对掩膜与依据」后再执行加强或推测修复。');
-        if (!$('#risk-ack')?.checked) {
-          return toast(requestedMode === 'speculative'
-            ? '推测性补全须勾选风险提示已知悉。'
-            : '加强修复须勾选风险提示（文化边界 / 非历史定稿）已知悉。');
-        }
-        if (requestedMode === 'enhanced' && !$('#allow-enhanced')?.checked) return toast('加强修复须勾选「允许加强」。');
-      }
-    }
-    setBusy(true);
-    try {
-      const rationale = ($('#rationale')?.value || '').trim() ||
-        `依据：仅处理经人工确认的当前选区，掩膜外像素保持不变。${generative ? ' AI 尝试性补全结果是推测，不是历史原貌，只能按假设归档。' : ($('#repair-mode').value === 'speculative' ? ' 推测结果仅作假设性建议，需人工复核。' : ' AI 补全仅为待复核候选，不代表历史原貌。')}`;
-      const mask = await invoke('saveMask', state.image.id, exportMaskBase64(), JSON.stringify(state.proposalIds || []));
-      const request = { image_id: state.image.id, mask_id: mask.id,
-        backend: generative ? 'diffusion' : $('#repair-backend').value, planner: $('#planner').value,
-        candidate_count: Number($('#candidate-number').value), instructions: $('#instructions').value,
-        mode: generative ? 'speculative' : $('#repair-mode').value, registration_id: state.registration?.id || null,
-        structure_control: $('#controlnet').checked,
-        budget: { candidates: Number($('#candidate-number').value), revisions: Number($('#revisions').value), timeout_seconds: Number($('#timeout').value), max_api_calls: 1 },
-        quality_thresholds: { boundary_pair_delta: 65 },
-        workflow: currentWorkflow(),
-        rationale,
-        evidence_level: generative ? 'speculative' : ($('#evidence-level')?.value || null),
-        expert_notes: ($('#expert-notes')?.value || '').trim(),
-        mask_source: (state.proposalIds || []).length ? 'ai_candidate' : 'manual',
-        allow_enhanced: Boolean($('#allow-enhanced')?.checked),
-        risk_acknowledged: generative ? true : Boolean($('#risk-ack')?.checked),
-        mask_gate_confirmed: Boolean($('#mask-gate-confirmed')?.checked),
-        has_unrestorable: hasUnrestorableRegions(),
-        has_uncertain: hasUncertainRegions(),
-        force_override: Boolean($('#force-override')?.checked),
-        force_override_reason: ($('#force-override-reason')?.value || '').trim(),
-        allow_generative_attempt: generative };
-      state.job = await invoke('createJob', JSON.stringify(request));
-      state.candidate = null; state.maskDirty = false;
-      $('#candidate-strip').innerHTML = '<div class="empty-inline">修复候选会显示在这里</div>';
-      $('#comparison-stage').innerHTML = '<div class="empty-inline">选择候选查看结果</div>';
-      showView('results'); toast(isProfessional() ? '专业分步任务已加入队列（单块执行）。' : '修复任务已加入工作队列。');
-      await refresh();
-    } catch (error) { setBusy(false); notifyError(error); }
-  }
-
-  async function refresh() {
+  if ($('btn-auto-stop')) $('btn-auto-stop').onclick = () => {
     if (!state.bridge) return;
-    try {
-      const hadImage = Boolean(state.image);
-      const snapshot = await invoke('snapshot'); state.lastSnapshot = snapshot;
-      renderModels(snapshot.models || {});
-      if (!state.image && !state.keepEmpty && snapshot.images?.length) {
-        const latestJob = snapshot.jobs?.[0];
-        const record = snapshot.images.find(item => item.id === latestJob?.image_id) || snapshot.images[0];
-        await loadImage(record);
-      }
-      if (state.job) state.job = snapshot.jobs.find(item => item.id === state.job.id) || state.job;
-      else if (!hadImage && !state.keepEmpty && snapshot.jobs?.length) state.job = snapshot.jobs.find(item => item.image_id === state.image?.id) || null;
-      const activeJob = ACTIVE.includes(state.job?.status) ? state.job : (snapshot.jobs || []).find(job => ACTIVE.includes(job.status));
-      state.activeJobId = activeJob?.id || null;
-      setBusy(Boolean(activeJob) || state.defectSubmitting);
-      $('[data-action="auto-restore"]').disabled = state.running || state.autoBusy || !state.image;
-      renderJob(state.job);
-      syncRegionUi();
-      renderBatchJobs(snapshot.jobs || []);
-      renderHistory(snapshot.jobs || []);
-      if (!$('#triple-modal').classList.contains('hidden')) renderTriple(snapshot.jobs || []);
-      const damageJobKey = (snapshot.jobs || []).map(job => `${job.id}:${job.status}:${job.defect_proposal_id || ''}`).join('|');
-      if (state.damageItems.length && damageJobKey !== state.damageJobKey) {
-        state.damageJobKey = damageJobKey;
-        renderDamage();
-      }
-      if (snapshot.aux_version !== state.auxVersion) {
-        state.auxVersion = snapshot.aux_version;
-        renderAux(snapshot.aux);
-      }
-      if (snapshot.registration) state.registration = snapshot.registration;
-    } catch (error) { console.warn(error); }
-  }
-
-  function renderModels(models) {
-    ['allow-generative-attempt', 'damage-generative'].forEach(id => {
-      const node = $('#' + id);
-      if (node) {
-        node.disabled = !models.diffusion;
-        node.closest('label')?.classList.toggle('disabled', !models.diffusion);
-      }
-    });
-    const labels = [['LaMa', models.lama], ['SAM 2', models.sam2], ['Qwen-VL', models.vision], ['SD', models.diffusion]];
-    $('#model-list').innerHTML = labels.map(([name, available]) => `<span class="model-tag ${available ? '' : 'off'}">${name}</span>`).join('');
-    const ready = models.lama ? 'LaMa 可用' : '传统修补可用';
-    $('#engine-status').innerHTML = `<i></i>${ready}`;
-    const backend = $('#repair-backend'); const prior = backend.value;
-    const items = [['opencv', '传统修补 · Telea / NS', true], ['lama', 'LaMa · 纹理补全', models.lama],
-      ['telea', 'Telea · 细裂缝', true], ['ns', 'Navier–Stokes · 细裂缝', true],
-      ['reference', '参考证据重建', models.reference], ['diffusion', '扩散推测补全', models.diffusion],
-      ['denoise', '局部降噪', true], ['color', '周边色调匹配', true], ['deblur', '局部锐化', true],
-      ['research', '壁画研究模型', models.research]];
-    backend.innerHTML = items.filter(([, , available]) => available).map(([value, title]) => `<option value="${value}">${title}</option>`).join('');
-    backend.value = items.some(([value, , available]) => value === prior && available) ? prior : (models.lama ? 'lama' : 'opencv');
-    $('#planner option[value="local"]').disabled = !models.vision;
-    $('#planner option[value="api"]').disabled = !models.api_configured;
-  }
-
-  function renderJob(job) {
-    if (!job) return;
-    if (job.mode === 'speculative') $('#archive-hypothesis').checked = true;
-    const running = ACTIVE.includes(job.status);
-    $('#job-status').textContent = ({ queued: '排队中', planning: '规划中', running: '修复中', evaluating: '质量检查', review: '等待复核', interrupted: '已中断', failed: '执行失败', cancelled: '已取消' })[job.status] || job.status;
-    $('#job-progress').style.width = `${Math.max(0, Math.min(100, job.progress || 0))}%`;
-    $('#job-percent').textContent = `${Math.max(0, Math.min(100, Math.round(job.progress || 0)))}%`;
-    const startedAt = Date.parse(job.started_at || '');
-    const liveElapsed = running && Number.isFinite(startedAt) ? Math.max(0, (Date.now() - startedAt) / 1000) : 0;
-    const elapsed = Math.max(0, Math.round((job.elapsed_seconds || 0) + liveElapsed));
-    let progressCopy = '等待任务';
-    if (running && job.progress > 18 && job.progress < 100) {
-      const fraction = Math.min(.98, Math.max(.02, (job.progress - 18) / 75));
-      const remaining = Math.max(1, Math.round(elapsed * (1 - fraction) / fraction));
-      progressCopy = `预计还需 ${remaining} 秒 · 已用 ${elapsed} 秒`;
-    } else if (running) {
-      const limit = Math.max(0, Number(job.budget?.timeout_seconds) || 0);
-      progressCopy = limit
-        ? `正在准备模型与修复方案 · 已用 ${elapsed} 秒 · 时间上限 ${limit} 秒`
-        : `正在准备模型与修复方案 · 已用 ${elapsed} 秒`;
-    } else if (job.status === 'review') {
-      progressCopy = `已完成 · 共用 ${Math.round(job.elapsed_seconds || elapsed)} 秒`;
-    } else if (['failed', 'cancelled', 'interrupted'].includes(job.status)) {
-      progressCopy = `任务${job.status === 'failed' ? '失败' : job.status === 'cancelled' ? '已取消' : '已中断'} · 已用 ${elapsed} 秒`;
-    }
-    $('#progress-estimate').textContent = progressCopy;
-    $('[data-action="run-repair"]').disabled = state.running || !state.image || !maskHasPixels() || (isProfessional() && hasUnrestorableRegions());
-    $('[data-action="run-repair"]').classList.toggle('hidden', running);
-    $('[data-action="cancel-job"]').classList.toggle('hidden', !state.activeJobId);
-    $('#resume-button').classList.toggle('hidden', running || !['interrupted', 'failed', 'cancelled'].includes(job.status));
-    $('#candidate-count').textContent = job.candidates?.length || 0;
-    const lines = [];
-    if (job.plan) lines.push(`<div class="event-line"><span class="event-time">修复计划</span>${escapeHtml(job.plan.summary || '')}</div>`);
-    (job.events || []).slice(-40).forEach(event => lines.push(`<div class="event-line"><span class="event-time">${escapeHtml((event.time || '').slice(11, 19))}</span>${escapeHtml(event.message)}</div>`));
-    if (job.error) lines.push(`<div class="event-line"><span class="event-time">错误</span>${escapeHtml(job.error)}</div>`);
-    $('#event-log').innerHTML = lines.join('') || '<div class="empty-log">生成任务后显示规划、工具调用与检查结果。</div>';
-    if (running) $('#event-log').scrollTop = $('#event-log').scrollHeight;
-    renderCandidates(job);
-  }
-
-  function renderBatchJobs(jobs = state.lastSnapshot?.jobs || []) {
-    const panel = $('#batch-jobs');
-    panel.classList.toggle('hidden', !state.batchJobIds.length);
-    const batch = state.batchJobIds.map(id => jobs.find(job => job.id === id)).filter(Boolean);
-    const finished = batch.filter(job => !ACTIVE.includes(job.status)).length;
-    $('#batch-summary').textContent = `本批次 ${state.batchJobIds.length} 项 · ${finished} 项已结束`;
-    const labels = { queued: '排队中', planning: '规划中', running: '修复中', evaluating: '质量检查',
-      review: '等待复核', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
-    $('#batch-job-list').innerHTML = batch.map((job, index) =>
-      `<button class="button batch-job ${job.id === state.job?.id ? 'active' : ''}" data-batch-job="${job.id}" aria-pressed="${job.id === state.job?.id}">第 ${index + 1} 项 · ${escapeHtml(labels[job.status] || job.status)}</button>`).join('');
-    $$('[data-batch-job]').forEach(button => button.addEventListener('click', () => selectBatchJob(button.dataset.batchJob).catch(notifyError)));
-  }
-
-  async function selectBatchJob(identifier) {
-    const job = (state.lastSnapshot?.jobs || []).find(item => item.id === identifier);
-    if (!job || job.image_id !== state.image?.id) return;
-    state.job = job; state.candidate = null;
-    $('#review-note').value = job.review?.note || '';
-    $('#archive-hypothesis').checked = Boolean(job.review?.archive_as_hypothesis || job.mode === 'speculative');
-    $$('input[name="review-decision"]').forEach(input => { input.checked = input.value === job.review?.decision; });
-    showPage('workbench'); showView('results');
-    renderJob(job); renderBatchJobs();
-    await installMask(job.mask_file_url, job.id);
-    await refresh();
-  }
-
-  function renderCandidates(job) {
-    const candidates = job.candidates || [];
-    if (!candidates.length) {
-      state.candidate = null;
-      $('#candidate-strip').innerHTML = '<div class="empty-inline">此任务还没有修复候选</div>';
-      $('#comparison-stage').innerHTML = '<div class="empty-inline">任务完成后，候选结果会显示在这里</div>';
-      $('[data-action="select-candidate"]').disabled = true;
-      $('[data-action="save-result"]').disabled = true;
-      $('[data-action="export-archive"]').disabled = true;
-      return;
-    }
-    const selected = state.candidate?.id || job.selected_id || candidates[0].id;
-    if (!state.candidate) state.candidate = candidates.find(item => item.id === selected) || candidates[0];
-    const methodNames = { lama: 'LaMa 纹理补全', telea: 'Telea 快速行进', ns: 'Navier–Stokes 边缘传播',
-      reference: '已核验壁画参考', diffusion: '扩散补全', imagine: 'Grok Imagine 全图重绘',
-      denoise: '局部降噪', color: '局部色调匹配', deblur: '局部锐化', research: '研究模型' };
-    $('#candidate-strip').innerHTML = candidates.map((candidate, index) => `<button class="candidate-card ${candidate.id === state.candidate?.id ? 'active' : ''}" data-candidate="${candidate.id}"><img src="${fileUrl(candidate.file_url)}"><span>${index + 1}. ${escapeHtml(methodNames[candidate.tool] || candidate.tool)}</span></button>`).join('');
-    $$('.candidate-card').forEach(item => item.addEventListener('click', () => {
-      state.candidate = candidates.find(candidate => candidate.id === item.dataset.candidate); renderCandidates(job); renderComparison();
-      if (job.selected_id === state.candidate?.id && job.review?.note && !$('#review-note').value) $('#review-note').value = job.review.note;
-    }));
-    renderComparison();
-  }
-
-  function applySwipe() {
-    const layer = $('.comparison-original');
-    if (!layer) return;
-    const ratio = Math.min(100, Math.max(0, Number($('#compare-range').value) || 0));
-    layer.style.width = `${ratio}%`;
-    const inner = layer.querySelector('img');
-    if (inner) inner.style.width = ratio > 0 ? `${10000 / ratio}%` : '0';
-  }
-
-  function layoutComparison() {
-    const frame = $('.comparison-frame');
-    if (!frame || !state.image) return;
-    const stage = $('#comparison-stage');
-    const width = state.image.width, height = state.image.height;
-    if (!width || !height) return;
-    const availableWidth = stage.clientWidth - 2;
-    const availableHeight = stage.clientHeight - 2;
-    if (availableWidth <= 0 || availableHeight <= 0) return;
-    const scale = Math.min(availableWidth / width, availableHeight / height);
-    frame.style.width = `${Math.max(1, Math.round(width * scale))}px`;
-    frame.style.height = `${Math.max(1, Math.round(height * scale))}px`;
-    applySwipe();
-  }
-
-  function renderComparison() {
-    const candidate = state.candidate; if (!candidate || !state.image) return;
-    const stage = $('#comparison-stage'); const mode = $('#comparison-mode').value;
-    const sourceUrl = fileUrl(state.image.file_url);
-    const url = mode === 'difference' ? fileUrl(candidate.difference_url) : fileUrl(candidate.file_url);
-    // One frame sized to the working image keeps the candidate and the original
-    // on exactly the same rectangle; previously the overlay was sized to the
-    // stage height while the candidate was letterboxed, so the swipe did not line up.
-    stage.innerHTML = '';
-    const frame = document.createElement('div');
-    frame.className = 'comparison-frame';
-    const base = document.createElement('img');
-    base.className = 'comparison-image';
-    base.src = url;
-    frame.appendChild(base);
-    if (mode === 'compare') {
-      const layer = document.createElement('div');
-      layer.className = 'comparison-original';
-      const original = document.createElement('img');
-      original.src = sourceUrl;
-      layer.appendChild(original);
-      frame.appendChild(layer);
-      $('#compare-range').oninput = applySwipe;
-    }
-    stage.appendChild(frame);
-    $('#compare-range').disabled = mode !== 'compare';
-    layoutComparison();
-    const metrics = candidate.metrics || {};
-    const maskLabel = metrics.evaluated_mask === 'enhanced_work_mask'
-      ? '扩大工作掩膜（enhanced_work_mask）外'
-      : (metrics.evaluated_mask === 'original_mask' ? '原始掩膜（mask.png）外' : '掩膜外');
-    $('#candidate-device').textContent = `${candidate.versions?.device || ''} · ${candidate.elapsed_seconds || 0}s`;
-    $('#candidate-metrics').textContent = `${maskLabel}最大差异 ${metrics.outside_max_difference ?? '-'} · 边界色差 ${metrics.boundary_color_gap ?? '-'} · ${candidate.speculative ? '推测性内容需单独复核' : (candidate.enhanced || state.job?.mode === 'enhanced') ? '加强修复·选区附近纹理补全·非历史定稿' : '工程指标不代表历史真实性'}`;
-    $('[data-action="select-candidate"]').disabled = ACTIVE.includes(state.job?.status);
-    $('[data-action="select-candidate"]').textContent = jobSelected(candidate.id) ? '已选定候选' : '选定候选';
-    $('[data-action="save-result"]').disabled = false;
-    $('[data-action="export-archive"]').disabled = !state.job?.selected_id;
-  }
-
-  const jobSelected = id => state.job?.selected_id === id;
-
-  function renderHistory(jobs = state.lastSnapshot?.jobs || []) {
-    const query = ($('#history-filter').value || '').trim().toLocaleLowerCase();
-    const images = state.lastSnapshot?.images || [];
-    const items = jobs.filter(job => {
-      const img = images.find(record => record.id === job.image_id);
-      return !query || (img?.name || '').toLocaleLowerCase().includes(query);
-    });
-    $('#history-list').innerHTML = items.map(job => {
-      const img = images.find(record => record.id === job.image_id);
-      const status = ({ review: '等待复核', failed: '失败', cancelled: '已取消', interrupted: '已中断' })[job.status] || job.status;
-      return `<button class="history-item" data-job="${job.id}" ${state.running ? 'disabled' : ''}><span><span class="history-name">${escapeHtml(img?.name || '壁画任务')}</span><span class="history-detail">${(job.created_at || '').slice(0, 16).replace('T', ' ')} · ${(job.candidates || []).length} 个候选</span></span><span class="history-state">${escapeHtml(status)}</span></button>`;
-    }).join('') || '<div class="empty-inline">暂无修复记录</div>';
-    $$('.history-item').forEach(item => item.addEventListener('click', async () => {
-      if (state.running || state.autoBusy) { toast('任务或 AI 分析进行中，完成后再打开历史任务。'); return; }
-      try {
-        const job = items.find(record => record.id === item.dataset.job);
-        const record = images.find(imageRecord => imageRecord.id === job.image_id);
-        await loadImage(record);
-        state.job = job; state.candidate = null;
-        await installMask(job.mask_file_url);
-        $('#repair-mode').value = job.mode || 'conservative'; $('#repair-backend').value = job.backend;
-        $('#planner').value = ['rules', 'local', 'api'].includes(job.planner) ? job.planner : 'rules';
-        $('#instructions').value = job.instructions || '';
-        $('#review-note').value = job.review?.note || '';
-        state.autoBusy = false;
-        setAutoStatus(job.auto?.summary || AUTO_HINT);
-        showPage('workbench'); showView(job.candidates?.length ? 'results' : 'edit'); await refresh();
-      } catch (error) { notifyError(error); }
-    }));
-  }
-
-  async function renderAux(aux) {
-    if (!aux || aux.status === 'idle') return;
-    if (aux.status === 'running') {
-      $('#sam-status').textContent = aux.label || '处理中';
-      if (/缺损/.test(aux.label || '')) $('#damage-status').textContent = '识别中';
-      if ((aux.label || '').includes('AI 正在分析')) setAutoStatus(aux.label);
-      return;
-    }
-    if (aux.status === 'error') {
-      $('#sam-status').textContent = '出错';
-      $('#proposal-note').textContent = aux.error || '工具执行失败。';
-      if (state.autoBusy) {
-        state.autoBusy = false;
-        setAutoStatus('AI 缺损分析失败：' + (aux.error || '未知错误'));
-      }
-      toast(aux.error || '辅助工具执行失败。');
-      return;
-    }
-    const result = aux.result || {};
-    if (result.auto) {
-      state.autoBusy = false;
-      const auto = result.auto;
-      state.damageItems = auto.defects || [];
-      state.selectedDamage = null;
-      state.job = null;
-      state.candidate = null;
-      state.proposalIds = [];
-      renderDamage(auto.summary || '');
-      if (state.damageItems.length) showModal('damage-modal');
-      $('#damage-status').textContent = state.damageItems.length ? `识别 ${state.damageItems.length} 项` : '无候选';
-      setAutoStatus(auto.summary || 'AI 分析完成，请人工核对缺损清单。');
-      $('#repair-mode').value = 'conservative';
-      if (auto.backend) $('#repair-backend').value = auto.backend;
-      $('#planner').value = state.lastSnapshot?.models?.vision ? 'local' : 'rules';
-      $('#rationale').value = auto.summary || 'AI 提出的缺损候选，已人工检查选区。';
-      $('#instructions').value = auto.planning_notes || '文化背景未核实；只做最小保守修补，不臆造壁画内容。';
-      renderCulturalContext(auto.cultural_context || {});
-      $('#candidate-strip').innerHTML = '<div class="empty-inline">修复候选会显示在这里</div>';
-      $('#comparison-stage').innerHTML = '<div class="empty-inline">选择候选查看结果</div>';
-      $('#candidate-count').textContent = '0';
-      $('#job-status').textContent = '尚未开始';
-      $('#job-progress').style.width = '0%';
-      $('#job-percent').textContent = '0%';
-      $('#progress-estimate').textContent = '等待任务';
-      $('[data-action="save-result"]').disabled = true;
-      $('[data-action="select-candidate"]').disabled = true;
-      $('[data-action="export-archive"]').disabled = true;
-      showPage('workbench'); showView('edit');
-      toast('AI 已生成待确认选区与文化观察；请核对后再生成修复候选。');
-      await refresh();
-      return;
-    }
-    if (result.items) {
-      state.autoBusy = false;
-      state.damageItems = result.items;
-      state.selectedDamage = null;
-      renderDamage(result.limitations || '');
-      $('#damage-status').textContent = result.items.length ? `待确认 ${result.items.length} 项` : '未发现候选';
-      toast(result.items.length ? `AI 提出 ${result.items.length} 个疑似缺损，请人工核验。` : 'AI 未发现候选，请人工检查原图。');
-      return;
-    }
-    if (result.proposal) {
-      state.proposal = result.proposal;
-      if (result.proposal.file_url) {
-        $('#proposal-image').src = `${fileUrl(result.proposal.file_url)}?v=${Date.now()}`;
-        $('#proposal-image').classList.remove('hidden'); $('#proposal-empty').classList.add('hidden');
-      }
-      $('#proposal-note').textContent = `${result.proposal.metadata?.notice || '辅助选区待人工确认。'} 候选面积 ${((result.proposal.fraction || 0) * 100).toFixed(2)}%。`;
-      $('[data-action="use-proposal"]').disabled = false; $('[data-action="merge-proposal"]').disabled = false;
-      $('#sam-status').textContent = '已生成待确认候选'; showPage('tools');
-      return;
-    }
-    if (result.references) { renderReferences(result.references); return; }
-    if (result.registration) {
-      state.registration = result.registration;
-      $('#registration-note').textContent = `内点 ${state.registration.inliers} · 中位误差 ${state.registration.median_error_px.toFixed(2)} px · 请人工核验覆盖区域。`;
-      $('#registration-preview').innerHTML = `<img src="${fileUrl(state.registration.overlay_url)}">`;
-      $('[data-action="approve-reference"]').disabled = false;
-      return;
-    }
-    if (result.notice) toast(result.notice);
-  }
-
-  const DAMAGE_LABELS = { crack: '裂缝', paint_loss: '颜料层缺失', plaster_loss: '地仗/灰泥缺失', flaking: '起甲/剥落', stain: '污渍/变色', other: '其他疑似缺损', manual: '手动标注缺损' };
-
-  function renderCulturalContext(context) {
-    const panel = $('#culture-summary');
-    if (!panel) return;
-    const lines = [];
-    if (context.visible_subject) lines.push(`<p><b>可见题材</b> ${escapeHtml(context.visible_subject)}</p>`);
-    if (context.possible_period_or_tradition) lines.push(`<p><b>可能年代 / 传统</b> ${escapeHtml(context.possible_period_or_tradition)} <small>待核实</small></p>`);
-    if (context.visual_clues?.length) lines.push(`<p><b>图像线索</b> ${escapeHtml(context.visual_clues.join('；'))}</p>`);
-    if (context.preservation_constraints?.length) lines.push(`<p><b>保护约束</b> ${escapeHtml(context.preservation_constraints.join('；'))}</p>`);
-    if (context.verification_needed?.length) lines.push(`<p><b>待查来源</b> ${escapeHtml(context.verification_needed.join('；'))}</p>`);
-    panel.innerHTML = `<strong>文化背景观察 · 未经考证</strong>${lines.join('') || '<p>AI 未能可靠判断，请结合馆藏记录或专家意见核实。</p>'}<small>修复规划会参考这些观察线索，但不会将模型猜测当成史实。</small>`;
-    panel.classList.remove('hidden');
-  }
-
-  function damageRecommendation(item) {
-    if (item.recommendation?.method) return item.recommendation.method;
-    const size = item.size || 'uncertain';
-    if (item.type === 'stain') return '局部色调匹配';
-    if (item.type === 'crack') return size === 'large' ? 'LaMa 候选；长裂缝需人工复核' : 'Navier–Stokes 细线修补';
-    if (['paint_loss', 'plaster_loss'].includes(item.type) && size === 'large') return 'LaMa 纹理补全';
-    if (['paint_loss', 'plaster_loss', 'flaking'].includes(item.type)) return 'Telea 局部纹理传播';
-    return '先人工确认，再选择保守修补';
-  }
-
-  function bboxPercent(bbox) {
-    const values = (bbox || [0, 0, 0, 0]).map(Number);
-    const x0 = Math.min(values[0], values[2]), y0 = Math.min(values[1], values[3]);
-    const width = Math.abs(values[2] - values[0]), height = Math.abs(values[3] - values[1]);
-    return { left: `${x0 / 10}%`, top: `${y0 / 10}%`, width: `${width / 10}%`, height: `${height / 10}%` };
-  }
-
-  function showDamageHighlight(item) {
-    const node = $('#damage-highlight');
-    if (!node || !item || !Array.isArray(item.bbox) || item.bbox.length !== 4) return;
-    Object.assign(node.style, bboxPercent(item.bbox));
-    node.classList.add('visible');
-  }
-
-  function clearDamageHighlight() {
-    const node = $('#damage-highlight');
-    if (!node) return;
-    node.classList.remove('visible');
-    node.style.left = node.style.top = node.style.width = node.style.height = '';
-  }
-
-  function renderTriple(jobs = state.lastSnapshot?.jobs || []) {
-    if (!state.image) return;
-    const original = $('#triple-original');
-    if (original) original.src = `${fileUrl(state.image.file_url)}?v=${state.image.id}`;
-    const update = (jobId, imageId, statusId) => {
-      const job = jobs.find(item => item.id === jobId);
-      const image = $('#' + imageId);
-      const status = $('#' + statusId);
-      if (!job) {
-        if (status) status.textContent = '未生成';
-        if (image) { image.classList.add('hidden'); image.removeAttribute('src'); }
-        return;
-      }
-      if (ACTIVE.includes(job.status)) {
-        if (status) status.textContent = `生成中…（${job.status}）`;
-        return;
-      }
-      if (job.status === 'failed') {
-        if (status) status.textContent = `失败：${job.error || '未知错误'}`;
-        return;
-      }
-      const candidate = (job.candidates || [])[0];
-      if (candidate?.file_url && image) {
-        image.src = `${fileUrl(candidate.file_url)}?v=${candidate.id}`;
-        image.classList.remove('hidden');
-      }
-      if (status) {
-        status.textContent = job.mode === 'speculative'
-          ? '已完成 · 推测性结果（只能按假设归档）'
-          : '已完成';
-      }
+    state.bridge.cancelAutoIterate();
+    if ($('auto-status')) $('auto-status').textContent = '已请求停止，将在当前识别或修复步骤结束后停下。';
+  };
+  if ($('btn-revert-original')) $('btn-revert-original').onclick = () => {
+    if (!state.bridge) return;
+    state.bridge.revertToOriginal();
+    setMode('original');
+  };
+  $('btn-apply-paint').onclick = applyPaintToDamageMap;
+  $('btn-clear-paint').onclick = clearPaint;
+  $('btn-eraser').onclick = () => {
+    state.brush.eraser = true;
+    document.querySelectorAll('#brush-types button').forEach((b) => b.classList.remove('active'));
+    $('btn-eraser').classList.add('active');
+  };
+  $('detect-strength').oninput = () => { $('detect-strength-val').textContent = (Number($('detect-strength').value) / 100).toFixed(2); };
+  $('brush-size').oninput = () => {
+    state.brush.size = Number($('brush-size').value);
+    $('brush-size-val').textContent = String(state.brush.size);
+  };
+  $('color-strength').oninput = () => { $('color-strength-val').textContent = (Number($('color-strength').value) / 100).toFixed(2); };
+  $('compare-range').oninput = () => {
+    state.compare = Number($('compare-range').value);
+    draw();
+  };
+  document.querySelectorAll('#modes button').forEach((btn) => {
+    btn.onclick = () => setMode(btn.dataset.mode);
+  });
+  $('viewport').addEventListener('pointerdown', (event) => {
+    if (state.mode !== 'compare' || !resultImage()) return;
+    const move = (ev) => {
+      const box = $('view').getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width));
+      state.compare = Math.round(ratio * 100);
+      $('compare-range').value = String(state.compare);
+      draw();
     };
-    update(state.triple.largeJobId, 'triple-large', 'triple-large-status');
-    update(state.triple.fullJobId, 'triple-full', 'triple-full-status');
-    const canDiffusion = Boolean(state.lastSnapshot?.models?.diffusion);
-    const canCloud = Boolean(state.lastSnapshot?.imagine?.configured);
-    const busy = state.running || state.autoBusy;
-    const largeButton = $('[data-action="generate-large-panel"]');
-    const fullButton = $('[data-action="generate-full-panel"]');
-    if (largeButton) {
-      largeButton.disabled = !canDiffusion || busy;
-      largeButton.title = canDiffusion ? '' : '需要安装扩散模型 models/sd-inpainting';
-    }
-    if (fullButton) {
-      fullButton.disabled = !(canDiffusion || canCloud) || busy;
-      fullButton.textContent = canCloud ? '生成全图（Grok）' : '生成全图';
-      fullButton.title = canCloud ? '使用完整原图调用 Grok Imagine 重绘' : '使用本地扩散全图生成';
-    }
-  }
-
-  function openTripleView() {
-    if (!state.image) return toast('请先打开一幅壁画。');
-    renderTriple();
-    showModal('triple-modal');
-  }
-
-  async function generateTriple(kind) {
-    if (!state.image) return toast('请先打开一幅壁画。');
-    if (kind === 'large' && !state.lastSnapshot?.models?.diffusion) {
-      return toast('大面积修补需要已安装本地扩散模型（models/sd-inpainting）。');
-    }
-    if (kind === 'full' && !state.lastSnapshot?.models?.diffusion && !state.lastSnapshot?.imagine?.configured) {
-      return toast('全图生成需要本地扩散模型或已配置 Grok Imagine。');
-    }
-    if (state.running || state.autoBusy) return toast('当前有任务在运行，请稍候。');
-    const button = $(`[data-action="generate-${kind}-panel"]`);
-    if (button) button.disabled = true;
-    try {
-      const job = await invoke(kind === 'large' ? 'generateLargeRepair' : 'generateFullImage', state.image.id);
-      state.triple[kind === 'large' ? 'largeJobId' : 'fullJobId'] = job.id;
-      renderTriple();
-      toast(kind === 'large'
-        ? '已启动 AI 大面积修补；生成结果是推测，不是历史原貌。'
-        : '已启动全图 AI 生成；结果是推测，不是历史原貌。');
-      await refresh();
-    } catch (error) {
-      notifyError(error);
-      renderTriple();
-    }
-  }
-
-  function openDamageModal() {
-    if (!state.image) return toast('请先打开一幅壁画。');
-    if (state.damageDrawMode) {
-      state.damageDrawMode = false; state.damageDraw = null;
-      $('#canvas-wrap')?.classList.remove('damage-drawing');
-      clearDamageHighlight();
-    }
-    renderDamage();
-    showModal('damage-modal');
-  }
-
-  function renderDamage(limitations = '') {
-    const list = $('#damage-list');
-    if (!list) return;
-    const count = state.damageItems.length;
-    const status = $('#damage-status');
-    if (status) status.textContent = count ? `共 ${count} 项` : '待分析';
-    const badge = $('#damage-count');
-    if (badge) badge.textContent = String(count);
-    const runAll = $('[data-action="run-all-defects"]');
-    if (!state.image || !count) {
-      list.innerHTML = '<div class="empty-inline">点“AI 分析缺损”生成清单，或点“手动添加缺损区域”框选。</div>';
-      $('#damage-note').textContent = limitations || '所有缺损都可以尝试修复；结果不满意可以重跑。';
-      $('#damage-image').classList.add('hidden'); $('#damage-empty').classList.remove('hidden');
-      if (runAll) runAll.disabled = true;
-      return;
-    }
-    const jobs = state.lastSnapshot?.jobs || [];
-    const busy = state.running || state.autoBusy;
-    const generative = Boolean($('#damage-generative')?.checked);
-    list.innerHTML = state.damageItems.map((item, index) => {
-      const [x0, y0, x1, y1] = item.bbox || [0, 0, 0, 0];
-      const extent = Math.max(0, (x1 - x0) * (y1 - y0)) / 100;
-      const job = jobs.find(record => record.defect_proposal_id === item.proposal_id);
-      const statusText = job ? `任务${['review', 'completed'].includes(job.status) ? '已完成' : job.status === 'failed' ? '失败' : '进行中'}` : '';
-      const method = item.recommendation?.method || damageRecommendation(item);
-      const selectedMethod = item.selectedMethod || 'recommended';
-      const alreadyQueued = job && ACTIVE.includes(job.status);
-      const busy = state.running || state.autoBusy;
-      const disabled = alreadyQueued || busy;
-      const hint = item.risk_notice
-        ? `风险提示（不会阻止运行）：${item.risk_notice}`
-        : (!item.proposal_id ? '暂无可用掩膜，运行时会按框自动生成矩形掩膜。' : '');
-      return `<div class="damage-item ${item === state.selectedDamage ? 'selected' : ''}" data-damage-row="${index}">` +
-        `<div class="damage-item-main"><button class="damage-select" data-damage="${index}">${String(index + 1).padStart(2, '0')} ${escapeHtml(DAMAGE_LABELS[item.type] || '其他疑似缺损')}</button>` +
-        `<small>${escapeHtml(item.size || 'manual')} · 框选约 ${extent.toFixed(2)}% · 置信 ${Math.round((item.confidence || 0) * 100)}%</small>` +
-        `<small>建议：${escapeHtml(method)}</small><label class="damage-method">修补方案 <select data-method-defect="${index}" ${disabled || generative ? 'disabled' : ''}>` +
-        `<option value="recommended" ${selectedMethod === 'recommended' ? 'selected' : ''}>采用建议</option>` +
-        `<option value="lama" ${selectedMethod === 'lama' ? 'selected' : ''} ${state.lastSnapshot?.models?.lama ? '' : 'disabled'}>LaMa AI 纹理补全${state.lastSnapshot?.models?.lama ? '' : '（未安装，将回退 Telea）'}</option>` +
-        `<option value="telea" ${selectedMethod === 'telea' ? 'selected' : ''}>Telea 局部纹理传播</option>` +
-        `<option value="ns" ${selectedMethod === 'ns' ? 'selected' : ''}>Navier–Stokes 细线修补</option>` +
-        `<option value="color" ${selectedMethod === 'color' ? 'selected' : ''}>局部色调匹配</option></select></label>` +
-        `${hint ? `<small>${escapeHtml(hint)}</small>` : ''}${statusText ? `<small>${statusText}</small>` : ''}</div>` +
-        `<div class="damage-item-actions"><button class="button" data-run-defect="${index}" ${disabled ? 'disabled' : ''}>运行修复</button></div></div>`;
-    }).join('');
-    $$('[data-damage]').forEach(button => button.addEventListener('click', () => selectDamage(Number(button.dataset.damage))));
-    $$('[data-method-defect]').forEach(select => select.addEventListener('change', () => {
-      state.damageItems[Number(select.dataset.methodDefect)].selectedMethod = select.value;
-    }));
-    $$('[data-run-defect]').forEach(button => button.addEventListener('click', () => runDefectRepairs([Number(button.dataset.runDefect)]).catch(notifyError)));
-    const generativeToggle = $('#damage-generative');
-    if (generativeToggle) generativeToggle.onchange = () => renderDamage(limitations);
-    const first = state.damageItems[0];
-    $('#damage-note').textContent = generative
-      ? 'AI 生成式补全（实验）：每项会用扩散模型按框直接生成，结果是推测，只能按假设归档；可能修坏，可重跑。'
-      : `${limitations || ''} 首项建议：${damageRecommendation(first)}。所有项都可以尝试修复，结果不满意可重跑。`;
-    if (runAll) {
-      runAll.disabled = busy || !state.damageItems.some(item => !jobs.some(job => job.defect_proposal_id === item.proposal_id && ACTIVE.includes(job.status)));
-    }
-  }
-
-  async function runDefectRepairs(indexes) {
-    if (!state.image) return toast('请先打开一幅壁画。');
-    if (state.running || state.autoBusy) return toast('请等待当前分析或修复任务完成。');
-    const generativeAttempt = Boolean($('#damage-generative')?.checked);
-    if (generativeAttempt && !state.lastSnapshot?.models?.diffusion) {
-      return toast('AI 生成式补全需要已安装扩散模型（models/sd-inpainting）。');
-    }
-    const selected = indexes.map(index => state.damageItems[index]).filter(Boolean);
-    if (!selected.length) return toast('没有可运行的缺损项。');
-    state.defectSubmitting = true;
-    setBusy(true);
-    renderDamage();
-    try {
-      const proposalIds = [];
-      const methods = {};
-      const failed = [];
-      for (const item of selected) {
-        if (!item.proposal_id) {
-          try {
-            const made = await invoke('addManualDefect', state.image.id, JSON.stringify({
-              bbox: item.bbox, type: item.type, size: item.size,
-            }));
-            item.proposal_id = made.defect.proposal_id;
-            item.region_class = 'fillable_lacuna';
-            item.repair_allowed = true;
-            item.confirmed = true;
-          } catch (error) {
-            failed.push({ item, error });
-            continue;
-          }
-        }
-        proposalIds.push(item.proposal_id);
-        if (item.selectedMethod && item.selectedMethod !== 'recommended') methods[item.proposal_id] = item.selectedMethod;
-      }
-      if (!proposalIds.length) {
-        notifyError(failed[0]?.error || new Error('没有可运行的缺损项。'));
-        return;
-      }
-      if (failed.length) toast(`${failed.length} 项无法自动生成掩膜，已跳过；其余继续运行。`);
-      const result = await invoke('runDefectRepairs', JSON.stringify({
-        image_id: state.image.id, proposal_ids: proposalIds, methods,
-        generative_attempt: generativeAttempt,
-      }));
-      const count = result.jobs?.length || 0;
-      if (!count) {
-        toast(result.skipped?.[0]?.reason || '当前没有可运行的缺损项。');
-        return;
-      }
-      hideModal('damage-modal');
-      state.batchJobIds = result.jobs.map(job => job.id);
-      state.job = result.jobs[0]; state.candidate = null;
-      state.activeJobId = result.jobs.find(job => ACTIVE.includes(job.status))?.id || null;
-      $('#review-note').value = '';
-      $('#archive-hypothesis').checked = generativeAttempt;
-      $$('input[name="review-decision"]').forEach(input => { input.checked = false; });
-      showPage('workbench'); showView('results');
-      renderJob(state.job); renderBatchJobs(result.jobs);
-      await installMask(state.job.mask_file_url, state.job.id);
-      const skipped = result.skipped?.length ? `；跳过 ${result.skipped.length} 项：${result.skipped[0].reason}` : '';
-      toast(`已启动 ${count} 个修复任务${skipped}。`);
-    } finally {
-      state.defectSubmitting = false;
-      await refresh();
-      renderDamage();
-    }
-  }
-
-  async function selectDamage(index) {
-    const item = state.damageItems[index];
-    if (!item || !state.image) return;
-    state.selectedDamage = item;
-    showDamageHighlight(item);
-    renderDamage();
-    hideModal('damage-modal');
-    showPage('workbench'); showView('edit');
-    toast(`已框出第 ${index + 1} 项；再次打开“缺损清单”可继续操作。`);
-    try {
-      const preview = await invoke('damagePreview', state.image.id, JSON.stringify(item));
-      if (preview?.file_url) {
-        $('#damage-image').src = `${fileUrl(preview.file_url)}?v=${Date.now()}`;
-        $('#damage-image').classList.remove('hidden'); $('#damage-empty').classList.add('hidden');
-      }
-    } catch (error) { console.warn(error); }
-  }
-
-  function beginManualDamage() {
-    if (!state.image) return toast('请先打开一幅壁画。');
-    if (state.running || state.autoBusy) return toast('请等待当前修复或 AI 分析完成。');
-    hideModal('damage-modal');
-    state.damageDrawMode = true;
-    state.damageDraw = null;
-    showPage('workbench'); showView('edit');
-    $('#canvas-wrap').classList.add('damage-drawing');
-    toast('在图像上拖动框选缺损区域；按 Esc 取消。');
-  }
-
-  function updateDamageDraft() {
-    const drawing = state.damageDraw;
-    if (!drawing || !canvas.width || !canvas.height) return;
-    const x0 = Math.min(drawing.start[0], drawing.end[0]) / canvas.width * 1000;
-    const y0 = Math.min(drawing.start[1], drawing.end[1]) / canvas.height * 1000;
-    const x1 = Math.max(drawing.start[0], drawing.end[0]) / canvas.width * 1000;
-    const y1 = Math.max(drawing.start[1], drawing.end[1]) / canvas.height * 1000;
-    const node = $('#damage-highlight');
-    if (!node) return;
-    Object.assign(node.style, bboxPercent([x0, y0, x1, y1]));
-    node.classList.add('visible');
-  }
-
-  async function finishDamageDraw() {
-    const drawing = state.damageDraw;
-    if (!drawing || !state.image) return;
-    state.damageDraw = null;
-    state.damageDrawMode = false;
-    $('#canvas-wrap').classList.remove('damage-drawing');
-    const x0 = Math.min(drawing.start[0], drawing.end[0]) / canvas.width * 1000;
-    const y0 = Math.min(drawing.start[1], drawing.end[1]) / canvas.height * 1000;
-    const x1 = Math.max(drawing.start[0], drawing.end[0]) / canvas.width * 1000;
-    const y1 = Math.max(drawing.start[1], drawing.end[1]) / canvas.height * 1000;
-    if (x1 - x0 < 4 || y1 - y0 < 4) {
-      clearDamageHighlight();
-      toast('框选太小，请重新拖动一个更大的区域。');
-      return;
-    }
-    const bbox = [x0, y0, x1, y1].map(value => Math.round(value));
-    try {
-      const made = await invoke('addManualDefect', state.image.id, JSON.stringify({ bbox, type: 'manual', size: 'manual' }));
-      const item = made.defect;
-      state.damageItems.push(item);
-      state.selectedDamage = item;
-      showDamageHighlight(item);
-      renderDamage();
-      showModal('damage-modal');
-      toast('已添加手动缺损；点“运行修复”或“运行全部”即可开始。');
-    } catch (error) {
-      notifyError(error);
-      clearDamageHighlight();
-    }
-  }
-
-  function renderReferences(records) {
-    state.references = records || [];
-    $('#reference-list').innerHTML = state.references.map(item => `<button class="reference-item ${item.id === state.selectedReference ? 'selected' : ''}" data-reference="${item.id}">${escapeHtml(item.name)}<small>${escapeHtml(item.metadata?.group || '')} · ${escapeHtml(item.metadata?.relation || '')} · 相似度 ${item.retrieval_score}</small></button>`).join('') || '<div class="empty-inline">没有匹配参考图</div>';
-    $$('.reference-item').forEach(item => item.addEventListener('click', () => {
-      state.selectedReference = item.dataset.reference; renderReferences(state.references);
-      $('[data-action="register-reference"]').disabled = !state.image;
-    }));
-  }
-
-  function escapeHtml(text) { return String(text ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]); }
-
-  function showModal(id) { $(`#${id}`).classList.remove('hidden'); }
-  function hideModal(id) { $(`#${id}`).classList.add('hidden'); }
-
-  async function saveReferenceForm() {
-    const payload = { source: $('#ref-source').value.trim(), license: $('#ref-license').value.trim(),
-      group: $('#ref-group').value.trim(), relation: $('#ref-relation').value };
-    if (!payload.source || !payload.license || !payload.group) {
-      $('#ref-error').textContent = '来源、许可依据与壁画分组均需填写。';
-      return;
-    }
-    $('#ref-error').textContent = '';
-    try {
-      const result = await invoke('addReference', JSON.stringify(payload));
-      if (!result) return hideModal('reference-modal');
-      hideModal('reference-modal'); toast('参考资料已导入。'); await refresh();
-    } catch (error) { $('#ref-error').textContent = error.message; }
-  }
-
-  async function saveVerifyNote() {
-    if (!state.registration) return hideModal('verify-modal');
-    const note = $('#verify-note').value.trim();
-    if (!note) { $('#verify-error').textContent = '请填写对应关系与核验依据。'; return; }
-    try {
-      await invoke('approveReference', state.registration.id, exportMaskBase64(), note);
-      hideModal('verify-modal'); toast('应用区域已核验并记录。'); await refresh();
-    } catch (error) { $('#verify-error').textContent = error.message; }
-  }
-
-  async function handleAction(action) {
-    try {
-      switch (action) {
-        case 'new-task':
-          if (state.running || state.autoBusy) return toast('任务或 AI 分析进行中，完成后再新建任务。');
-          await loadImage(null); state.image = null; $('#empty-state').classList.remove('hidden'); imageWrap.classList.add('hidden'); break;
-        case 'open-image': await openImage(); break;
-        case 'open-damage-list': openDamageModal(); break;
-        case 'close-damage-list': hideModal('damage-modal'); break;
-        case 'add-manual-defect': beginManualDamage(); break;
-        case 'open-triple-view': openTripleView(); break;
-        case 'close-triple-view': hideModal('triple-modal'); break;
-        case 'generate-large-panel': await generateTriple('large'); break;
-        case 'generate-full-panel': await generateTriple('full'); break;
-        case 'load-demo': { if (state.running || state.autoBusy) return toast('任务或 AI 分析进行中，完成后再载入图像。'); const record = await invoke('loadDemo'); await loadImage(record); break; }
-        case 'undo': {
-          if (state.currentStroke) break;
-          const last = state.strokeOrder.pop();
-          if (last === 'region') state.regionStrokes.pop();
-          else if (last === 'mask') state.maskStrokes.pop();
-          if (last) redrawMask();
-          break;
-        }
-        case 'clear-mask': state.maskStrokes = []; state.regionStrokes = []; state.strokeOrder = []; state.currentStroke = null; state.baseMask = null; redrawMask(); break;
-        case 'import-mask': { const result = await invoke('importMask'); if (result?.mask_data) await showMaskFromBase64(result.mask_data); break; }
-        case 'zoom-in': state.zoom = Math.min(3, state.zoom * 1.15); updateCanvasSize(); break;
-        case 'zoom-out': state.zoom = Math.max(.5, state.zoom / 1.15); updateCanvasSize(); break;
-        case 'zoom-fit': state.zoom = 1; updateCanvasSize(); break;
-        case 'run-repair': await createJob(); break;
-        case 'auto-restore': {
-          if (!state.image) return toast('请先打开一幅壁画。');
-          if (state.running || state.autoBusy) return toast('已有任务或 AI 分析在执行，请稍候。');
-          state.autoBusy = true;
-          state.job = null; state.candidate = null;
-          $('#candidate-strip').innerHTML = '<div class="empty-inline">AI 分析完成后显示修复候选</div>';
-          $('#comparison-stage').innerHTML = '<div class="empty-inline">AI 分析进行中</div>';
-          $('#candidate-count').textContent = '0';
-          $('[data-action="save-result"]').disabled = true;
-          $('[data-action="select-candidate"]').disabled = true;
-          $('[data-action="export-archive"]').disabled = true;
-          $('[data-action="run-repair"]').disabled = true;
-          $('[data-action="auto-restore"]').disabled = true;
-          renderDamage();
-          setAutoStatus('AI 正在识别原图损伤、整理文化线索并生成待确认选区…');
-          try {
-            const payload = JSON.stringify({ image_id: state.image.id, workflow: 'professional_step' });
-            await invoke('autoRestore', payload);
-            toast('AI 正在分析，完成后会显示逐项缺损清单。');
-          } catch (error) {
-            state.autoBusy = false;
-            setAutoStatus('AI 缺损分析失败：' + (error.message || error));
-            notifyError(error);
-            await refresh();
-          }
-          break;
-        }
-        case 'run-all-defects': await runDefectRepairs(state.damageItems.map((_, index) => index)); break;
-        case 'cancel-job': { const identifier = state.activeJobId || state.job?.id; if (identifier) { await invoke('cancelJob', identifier); } await refresh(); break; }
-        case 'resume-job': if (state.job) await invoke('resumeJob', state.job.id); await refresh(); break;
-        case 'select-candidate': {
-          if (state.job && state.candidate) {
-          const decision = selectedDecision();
-          if (isProfessional() && !decision) return toast('专业分步：请先选择采纳 / 修改后采纳 / 驳回。');
-          const notePayload = JSON.stringify({
-            note: $('#review-note').value,
-            archive_as_hypothesis: Boolean($('#archive-hypothesis')?.checked),
-            decision: decision || null,
-          });
-          state.job = await invoke('selectCandidate', state.job.id, state.candidate.id, notePayload);
-          toast(state.job?.selected_as === 'rejected' ? '已驳回该候选，不进入下一档。'
-            : state.job?.selected_as === 'hypothesis' ? '已按假设性建议归档。'
-            : state.job?.selected_as === 'enhanced' ? '已选定加强修复结果（非历史定稿）。'
-            : state.job?.selected_as === 'modified' ? '已按修改后结果采纳。'
-            : '候选选择已保存。');
-          renderComparison(); await refresh();
-          }
-        } break;
-        case 'export-overlay': {
-          if (!state.image) return toast('请先打开一幅壁画。');
-          const out = document.createElement('canvas');
-          out.width = canvas.width; out.height = canvas.height;
-          const octx = out.getContext('2d');
-          octx.drawImage(image, 0, 0, out.width, out.height);
-          octx.drawImage(canvas, 0, 0);
-          if (regionCanvas) octx.drawImage(regionCanvas, 0, 0);
-          octx.fillStyle = 'rgba(0,0,0,0.55)';
-          octx.fillRect(0, out.height - 36, out.width, 36);
-          octx.fillStyle = '#fff'; octx.font = '14px sans-serif';
-          octx.fillText('琥珀=可修露底 · 红=不确定 · 深红=不可复原｜结果须人工复核', 12, out.height - 14);
-          const link = document.createElement('a');
-          link.download = `mural-overlay-${Date.now()}.png`;
-          link.href = out.toDataURL('image/png');
-          link.click();
-          toast('已导出标红对照图。');
-          break;
-        }
-        case 'save-result': if (state.candidate) {
-          try { await invoke('saveResult', state.candidate.id); } catch (error) { notifyError(error); }
-        } break;
-        case 'export-archive': {
-          if (state.job) await invoke('exportArchive', state.job.id);
-          break;
-        }
-        case 'open-settings': openSettings(); break;
-        case 'close-settings': hideModal('settings-modal'); break;
-        case 'save-settings': await saveSettings(); break;
-        case 'open-reference': showModal('reference-modal'); $('#ref-error').textContent = ''; break;
-        case 'close-reference': hideModal('reference-modal'); break;
-        case 'save-reference': await saveReferenceForm(); break;
-        case 'open-verify': if (state.registration) { showModal('verify-modal'); $('#verify-error').textContent = ''; } break;
-        case 'close-verify': hideModal('verify-modal'); break;
-        case 'save-verify': await saveVerifyNote(); break;
-        case 'propose-damage': if (state.image) await invoke('proposeDamage', state.image.id); showPage('tools'); break;
-        case 'sam-point': setTool('sam-point'); state.promptPoints = []; state.promptLabels = []; showPage('workbench'); showView('edit'); toast('左键添加前景点，右键添加背景点。'); break;
-        case 'sam-box': setTool('sam-box'); state.promptBox = null; showPage('workbench'); showView('edit'); toast('在图像上拖动框选目标。'); break;
-        case 'run-sam': if (state.image) await invoke('runSam', state.image.id, JSON.stringify(state.promptPoints), JSON.stringify(state.promptLabels), JSON.stringify(state.promptBox)); break;
-        case 'clear-prompts': state.promptPoints = []; state.promptLabels = []; state.promptBox = null; setTool('brush'); toast('提示已清除。'); break;
-        case 'use-proposal': if (state.proposal) { await invoke('adoptProposal', state.proposal.id); await installMask(state.proposal.mask_file_url); state.proposalIds = [state.proposal.id]; showPage('workbench'); showView('edit'); setTool('brush'); } break;
-        case 'merge-proposal': if (state.proposal) { const current = exportMaskBase64(); state.proposal = await invoke('mergeProposal', state.proposal.id, current); await installMask(state.proposal.mask_file_url); state.proposalIds = [...(state.proposalIds || []), state.proposal.id]; showPage('workbench'); showView('edit'); setTool('brush'); } break;
-        case 'add-reference': showModal('reference-modal'); $('#ref-error').textContent = ''; break;
-        case 'search-references': await invoke('searchReferences', $('#reference-query').value, $('#reference-group').value); break;
-        case 'register-reference': if (state.selectedReference && state.image) await invoke('registerReference', state.image.id, state.selectedReference, exportMaskBase64()); break;
-        case 'approve-reference': if (state.registration && state.image) { showModal('verify-modal'); $('#verify-error').textContent = ''; } break;
-        case 'import-dataset': { const result = await invoke('importDataset'); if (result?.notice) toast(result.notice); break; }
-        case 'export-splits': { const result = await invoke('exportSplits'); if (result?.notice) toast(result.notice); break; }
-        case 'evaluate-pair': if (state.candidate) await invoke('evaluatePair', state.candidate.id); else toast('请先选择候选。'); break;
-        case 'batch-jobs': { const result = await invoke('batchJobs', JSON.stringify(readSettings())); if (result?.notice) { toast(result.notice); await refresh(); } break; }
-        case 'show-models': await invoke('showModels'); break;
-        case 'backup-workspace': { const result = await invoke('backupWorkspace'); if (result?.path) toast('工作空间已备份。'); else if (result?.cancelled) toast('已取消备份。'); break; }
-      }
-    } catch (error) { notifyError(error); }
-  }
-
-  function openSettings() {
-    $('#api-kind').value = state.lastSnapshot?.api?.kind || 'responses';
-    $('#api-base').value = state.lastSnapshot?.api?.base_url || 'https://api.openai.com/v1';
-    $('#api-model').value = state.lastSnapshot?.api?.model || '';
-    $('#api-key').value = '';
-    $('#api-json').checked = state.lastSnapshot?.api?.json_mode !== false;
-    $('#imagine-base').value = state.lastSnapshot?.imagine?.base_url || 'https://api.x.ai/v1';
-    $('#imagine-model').value = state.lastSnapshot?.imagine?.model || 'grok-imagine-image-2.0';
-    $('#imagine-key').value = '';
-    $('#api-error').textContent = '';
-    showModal('settings-modal');
-  }
-
-  async function saveSettings() {
-    const form = { kind: $('#api-kind').value, base_url: $('#api-base').value.trim(), model: $('#api-model').value.trim(), key: $('#api-key').value, json_mode: $('#api-json').checked,
-      imagine: { provider: 'openai_json', base_url: $('#imagine-base').value.trim(), model: $('#imagine-model').value.trim(), key: $('#imagine-key').value } };
-    try { await invoke('saveApiSettings', JSON.stringify(form)); hideModal('settings-modal'); toast('API 配置已保存。'); await refresh(); }
-    catch (error) { $('#api-error').textContent = error.message; }
-  }
-
-  function addReference() { showModal('reference-modal'); $('#ref-error').textContent = ''; }
-
-  function readSettings() {
-    return { backend: $('#repair-backend').value, planner: $('#planner').value, count: Number($('#candidate-number').value),
-      instructions: $('#instructions').value, rounds: Number($('#revisions').value), timeout: Number($('#timeout').value),
-      mode: $('#repair-mode').value };
-  }
-
-  document.addEventListener('click', event => {
-    const page = event.target.closest('[data-page]'); if (page) { showPage(page.dataset.page); return; }
-    const view = event.target.closest('[data-view]'); if (view) { showView(view.dataset.view); return; }
-    const action = event.target.closest('[data-action]'); if (action) { handleAction(action.dataset.action); return; }
-    const tool = event.target.closest('[data-tool]'); if (tool) setTool(tool.dataset.tool);
+    move(event);
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
   });
-  $('#brush-size').addEventListener('input', event => { state.brushSize = Number(event.target.value); $('#brush-value').value = String(state.brushSize); });
-  $('#repair-mode').addEventListener('change', event => {
-    const backend = $('#repair-backend');
-    if (event.target.value === 'evidence') backend.value = 'reference';
-    else if (event.target.value === 'speculative' || event.target.value === 'enhanced') {
-      backend.value = state.lastSnapshot?.models?.diffusion ? 'diffusion' : (state.lastSnapshot?.models?.lama ? 'lama' : 'opencv');
-    }
-    else backend.value = state.lastSnapshot?.models?.lama ? 'lama' : 'opencv';
-    $('#controlnet').disabled = event.target.value !== 'speculative' || !state.lastSnapshot?.models?.controlnet;
-    if (event.target.value === 'speculative' && $('#evidence-level')) $('#evidence-level').value = 'speculative';
-    if (event.target.value === 'enhanced' && $('#evidence-level')) $('#evidence-level').value = 'enhanced';
-    if (event.target.value === 'conservative' && $('#evidence-level')) $('#evidence-level').value = 'conservative';
-  });
-  $('#professional-step')?.addEventListener('change', syncProfessionalUi);
-  $('#repair-mode')?.addEventListener('change', syncProfessionalUi);
-  $('#evidence-level')?.addEventListener('change', syncProfessionalUi);
-  $('#force-override')?.addEventListener('change', syncProfessionalUi);
-  $('#allow-generative-attempt')?.addEventListener('change', event => {
-    if (event.target.checked) {
-      $('#repair-mode').value = 'speculative';
-      $('#evidence-level').value = 'speculative';
-      $('#risk-ack').checked = true;
-      toast('已启用 AI 尝试性补全：将用扩散模型生成，结果须按假设归档。');
-    }
-    syncProfessionalUi();
-  });
-  syncProfessionalUi();
-  $('#professional-step').checked = true;
-  $('#planner').addEventListener('change', event => {
-    $('#planner-note').textContent = event.target.value === 'api' ? '会向已配置服务发送图像缩略图、掩膜预览和备注。' : event.target.value === 'local' ? '本地 Qwen3-VL 分析图像，不发送数据。' : '本地规则不会发送图像。';
-  });
-  $('#comparison-mode').addEventListener('change', renderComparison);
-  $('#history-filter').addEventListener('input', () => renderHistory());
-  $('#source-image').addEventListener('load', updateCanvasSize);
-  new ResizeObserver(updateCanvasSize).observe($('#image-stage'));
-  new ResizeObserver(() => layoutComparison()).observe($('#comparison-stage'));
+  window.addEventListener('resize', draw);
+  bindPaint();
+}
 
-  canvas.addEventListener('pointerdown', event => {
-    if (!state.image || !image.naturalWidth || state.running) return;
-    const point = pointAt(event);
-    try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* synthetic/edge pointer */ }
-    if (state.damageDrawMode) {
-      event.preventDefault();
-      state.damageDraw = { start: point, end: point };
-      updateDamageDraft();
-      return;
-    }
-    if (state.tool === 'sam-point') {
-      state.promptPoints.push(point); state.promptLabels.push(event.button === 2 ? 0 : 1); toast('已记录分割提示点。'); return;
-    }
-    if (state.tool === 'sam-box') { state.promptBox = [point[0], point[1], point[0], point[1]]; return; }
-    if (event.button !== 0) return;
-    state.currentStroke = { tool: state.tool, size: state.brushSize * canvas.width / canvas.clientWidth, points: [point] };
-    $('#mask-gate-confirmed').checked = false;
-    paintStroke(state.currentStroke); state.maskDirty = true; setBusy(state.running);
+function connectBridge() {
+  if (typeof QWebChannel === 'undefined' || typeof qt === 'undefined') {
+    toast('请通过 start.ps1 启动桌面应用（需要 Qt WebChannel）。');
+    return;
+  }
+  new QWebChannel(qt.webChannelTransport, (channel) => {
+    const bridge = channel.objects.bridge;
+    state.bridge = bridge;
+    bridge.notify.connect(toast);
+    bridge.progress.connect(setProgress);
+    bridge.failed.connect((message) => {
+      state.awaitingPaintMerge = false;
+      const running = !!(state.data && state.data.auto_iterate && state.data.auto_iterate.active);
+      if (!running) setProgress('', 0);
+      toast(message);
+    });
+    bridge.stateChanged.connect((payload) => {
+      const data = typeof payload === 'string' ? JSON.parse(payload) : payload;
+      if (!(data.auto_iterate && data.auto_iterate.active)) setProgress('', 0);
+      applyState(payload);
+    });
+    applyState(bridge.getState());
+    toast('就绪。所有结果都是对照片做的数字修补或增强，不是历史原貌或文物定稿。');
   });
-  canvas.addEventListener('pointermove', event => {
-    if (state.damageDraw) {
-      state.damageDraw.end = pointAt(event);
-      updateDamageDraft();
-      return;
-    }
-    if (state.currentStroke) {
-      state.currentStroke.points.push(pointAt(event));
-      redrawMask();
-    }
-    if (state.tool === 'sam-box' && state.promptBox && event.buttons) state.promptBox.splice(2, 2, ...pointAt(event));
-  });
-  canvas.addEventListener('pointerup', () => {
-    if (state.damageDraw) {
-      finishDamageDraw().catch(notifyError);
-      return;
-    }
-    if (!state.currentStroke) return;
-    if (isRegionTool(state.currentStroke.tool)) {
-      state.regionStrokes.push(state.currentStroke); state.strokeOrder.push('region');
-    } else {
-      state.maskStrokes.push(state.currentStroke); state.strokeOrder.push('mask');
-    }
-    state.currentStroke = null;
-    redrawMask();
-  });
-  canvas.addEventListener('contextmenu', event => event.preventDefault());
-  $('#image-stage').addEventListener('wheel', event => {
-    if (event.ctrlKey) { event.preventDefault(); state.zoom = Math.max(.5, Math.min(3, state.zoom * (event.deltaY < 0 ? 1.1 : .9))); updateCanvasSize(); }
-  }, { passive: false });
-  document.addEventListener('keydown', event => {
-    if (event.target.matches('input,textarea,select')) return;
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') { event.preventDefault(); openImage(); return; }
-    if (event.key.toLowerCase() === 'b') setTool('brush');
-    if (event.key.toLowerCase() === 'e') setTool('eraser');
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); handleAction('undo'); }
-    if (event.key === 'Escape') {
-      if (state.damageDrawMode) {
-        state.damageDrawMode = false; state.damageDraw = null;
-        $('#canvas-wrap').classList.remove('damage-drawing');
-        clearDamageHighlight();
-        toast('已取消手动框选。');
-        return;
-      }
-      ['settings-modal', 'reference-modal', 'verify-modal', 'damage-modal'].forEach(hideModal);
-    }
-  });
+}
 
-  new QWebChannel(qt.webChannelTransport, channel => {
-    state.bridge = channel.objects.bridge;
-    state.bridge.notify.connect(message => toast(message));
-    state.bridge.auxCompleted.connect(() => refresh());
-    refresh(); setInterval(refresh, 900);
-  });
-
-  // Test seam: the acceptance tests drive the same mask round-trip and job flow
-  // through the shipped frontend instead of duplicating the logic in Python.
-  window.__shibui = { state, loadImage, installMask, showMaskFromBase64, exportMaskBase64, refresh, renderDamage,
-    renderComparison, layoutComparison };
-})();
+bindUi();
+connectBridge();

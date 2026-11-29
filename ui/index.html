@@ -3,137 +3,160 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' qrc: data: blob:; img-src 'self' file: data: blob:; style-src 'self'; script-src 'self' qrc:; connect-src 'self' qrc:;">
-  <title>拾壁 · 壁画修复工作台</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' qrc: data: blob:; img-src 'self' file: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' qrc:; connect-src 'self' qrc:;">
+  <title>拾壁 2.0</title>
   <link rel="stylesheet" href="styles.css">
   <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">拾</span><span><b>拾壁</b><small>MURAL RESTORATION</small></span></div>
-      <button class="new-task" data-action="new-task"><span class="plus">+</span> 新建修复任务</button>
-      <div class="side-label">工作空间</div>
-      <nav class="primary-nav">
-        <button class="nav-item active" data-page="workbench"><span class="nav-icon icon-work"></span>工作台</button>
-        <button class="nav-item" data-page="tools"><span class="nav-icon icon-tools"></span>工具与评测</button>
-        <button class="nav-item" data-page="history"><span class="nav-icon icon-history"></span>历史记录</button>
-      </nav>
-      <div class="sidebar-bottom">
-        <div class="side-label">本机模型</div>
-        <div id="model-list" class="model-list"></div>
-        <button class="nav-item settings-link" data-action="open-settings"><span class="nav-icon icon-settings"></span>API 设置</button>
-        <small class="version">DESKTOP · 1.0</small>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <span class="mark">拾</span>
+        <div>
+          <b>拾壁 2.0</b>
+          <small>壁画照片数字修补</small>
+        </div>
       </div>
-    </aside>
+      <div class="top-actions">
+        <button id="btn-open">打开图像</button>
+        <button id="btn-sample" class="ghost">示例坐佛图</button>
+        <button id="btn-export" class="ghost">导出结果</button>
+        <button id="btn-settings" class="ghost">API 设置</button>
+      </div>
+    </header>
 
-    <main class="main-area">
-      <header class="topbar">
-        <div><div class="crumb">拾壁 <span>/</span> 数字壁画修复</div><h1 id="page-title">修复工作台</h1></div>
-        <div class="top-actions"><span id="engine-status" class="status-pill"><i></i>本地引擎</span><button class="icon-button" data-action="open-settings" aria-label="设置" title="API 设置"><span class="icon-settings"></span></button></div>
-      </header>
-
-      <section id="page-workbench" class="page active">
-        <div class="workbench">
-          <section class="center-column">
-            <div class="image-heading"><div><strong id="image-name">导入壁画图像</strong><span id="image-meta">选择本地图片开始</span></div><div class="image-actions"><button class="button" data-action="open-image">打开图像</button><button class="button subtle" data-action="load-demo">练习图</button><button class="button subtle" data-action="open-damage-list">缺损清单</button><button class="button subtle" data-action="open-triple-view">三分屏对照</button></div></div>
-            <div class="view-tabs"><button class="view-tab active" data-view="edit">圈选修复区</button><button class="view-tab" data-view="results">候选对照 <span id="candidate-count" class="count">0</span></button></div>
-
-            <div id="edit-view" class="view-panel active">
-              <div class="canvas-toolbar">
-                <div class="tool-group"><button class="tool-button active" data-tool="brush" title="可修露底（琥珀）">可修露底</button><button class="tool-button" data-tool="uncertain" title="不确定（红）">不确定</button><button class="tool-button" data-tool="unrestorable" title="不可复原（红斜线）">不可复原</button><button class="tool-button" data-tool="eraser" title="橡皮">橡皮</button><span class="toolbar-divider"></span><label class="range-label">笔径 <input id="brush-size" type="range" min="4" max="120" value="28"><output id="brush-value">28</output></label></div>
-                <div class="tool-group"><button class="icon-button" data-action="undo" title="撤销">撤销</button><button class="icon-button" data-action="clear-mask" title="清空掩膜">清空</button><button class="icon-button" data-action="import-mask" title="导入掩膜">导入掩膜</button><span class="toolbar-divider"></span><button class="icon-button" data-action="zoom-out" title="缩小">−</button><button class="icon-button" data-action="zoom-fit" title="适应窗口">适应</button><button class="icon-button" data-action="zoom-in" title="放大">+</button></div>
-              </div>
-              <div id="image-stage" class="image-stage">
-                <div id="empty-state" class="empty-state"><div class="empty-icon"><span></span></div><strong>把一幅壁画带入工作台</strong><p>原图会单独保存，修复只作用于你圈选的区域。</p><button class="button primary" data-action="open-image">选择图像</button></div>
-                <div id="canvas-wrap" class="canvas-wrap hidden"><img id="source-image" draggable="false"><canvas id="mask-canvas"></canvas><canvas id="region-canvas" class="region-canvas"></canvas><div id="damage-highlight" class="damage-highlight"></div></div>
-              </div>
-              <div class="canvas-footer"><span id="mask-status">琥珀=可修露底 · 红=不确定 · 深红斜线=不可复原</span><span>Ctrl + 滚轮缩放 · B 画笔 · E 橡皮</span></div>
-            </div>
-
-            <div id="results-view" class="view-panel results-panel">
-              <section id="batch-jobs" class="batch-jobs hidden" aria-label="缺损修复批次"><div id="batch-summary" class="field-note" aria-live="polite"></div><div id="batch-job-list" class="batch-job-list"></div></section>
-              <div id="candidate-strip" class="candidate-strip"><div class="empty-inline">修复候选会显示在这里</div></div>
-              <div class="comparison-toolbar"><select id="comparison-mode"><option value="compare">滑动对照</option><option value="result">修复结果</option><option value="difference">修改差异</option></select><span>原图</span><input id="compare-range" type="range" min="0" max="100" value="50"><span>候选</span><span id="candidate-device" class="muted"></span></div>
-              <div id="comparison-stage" class="comparison-stage"><div class="empty-inline">选择候选查看结果</div></div>
-              <div id="candidate-metrics" class="metrics-line">掩膜外像素保持不变；工程评分不代表历史真实性。</div>
-              <div class="review-row decision-row">
-                <span class="field-label">人工复核（硬门槛）</span>
-                <label class="check-row compact"><input type="radio" name="review-decision" value="adopt"><span>采纳</span></label>
-                <label class="check-row compact"><input type="radio" name="review-decision" value="modify"><span>修改后采纳</span></label>
-                <label class="check-row compact"><input type="radio" name="review-decision" value="reject"><span>驳回</span></label>
-              </div>
-              <div class="review-row"><input id="review-note" maxlength="2000" placeholder="复核意见（选填；拒答/驳回建议填写）"><label class="check-row compact"><input id="archive-hypothesis" type="checkbox"><span>将推测结果标记为假设性建议</span></label><button class="button primary" data-action="select-candidate">确认复核决定</button><button class="button primary" data-action="export-overlay">导出标注对照图</button><button class="button" data-action="export-archive">导出修复档案</button><button class="button" data-action="save-result">保存修复图像</button></div>
-              <p class="review-footer">修复候选需人工复核；加强与推测结果不代表历史原貌。</p>
-            </div>
-          </section>
-
-          <aside class="inspector">
-            <div class="inspector-section"><div class="section-title"><span>AI 修复助手</span><span id="mask-fraction" class="muted"></span></div>
-              <button class="button primary ai-start-button" data-action="auto-restore" id="auto-button" disabled>AI 分析缺损与文化线索</button>
-              <small id="auto-status" class="field-note">先识别原图已有损伤、描述可见文化线索并生成待确认选区。</small>
-              <section id="culture-summary" class="culture-summary hidden" aria-live="polite"></section>
-              <section class="damage-workflow compact">
-                <div class="section-title"><span>缺损清单</span><span id="damage-count" class="quiet-badge">0</span></div>
-                <button class="button primary" data-action="open-damage-list">打开缺损清单</button>
-                <small class="field-note">弹窗内逐项查看、手动添加缺损，并统一开始修复。</small>
-              </section>
-              <details class="manual-repair-settings"><summary>手动画布修复</summary>
-                <label class="check-row"><input id="mask-gate-confirmed" type="checkbox"><span>我已检查并确认红色选区确实需要修复</span></label>
-                <button class="button primary run-button" data-action="run-repair" disabled>修复手动画选区</button>
-              </details>
-              <label class="check-row hidden"><input id="professional-step" type="checkbox" checked><span>AI 待确认工作流</span></label>
-              <details class="advanced-settings"><summary>高级设置与人工修复工具</summary>
-              <div class="advanced-content">
-              <small id="professional-note" class="field-note">高级选项可留空；默认保守修补。高风险区域仍须专业人员确认。</small>
-              <label class="check-row"><input id="force-override" type="checkbox"><span>专家强制放行不确定红区（仅可保守，须写理由）</span></label>
-              <textarea id="force-override-reason" maxlength="2000" rows="2" placeholder="强制放行理由（uncertain 必填）" class="hidden"></textarea>
-              <label class="check-row"><input id="risk-ack" type="checkbox"><span>已知悉文化边界与风险（加强修复或推测性补全，均非历史定稿）</span></label>
-              <label class="field-label" for="repair-mode">修复模式</label><select id="repair-mode"><option value="conservative" selected>保守修补</option><option value="enhanced">加强修复 · 非历史定稿</option><option value="evidence">证据辅助 · 需核验参考图</option><option value="speculative">推测性补全 · 假设性结果</option></select>
-              <label class="field-label" for="evidence-level">证据等级</label><select id="evidence-level"><option value="conservative" selected>conservative · 可执行保守修补</option><option value="observation">observation · 只观察不执行</option><option value="enhanced">enhanced · 加强修复</option><option value="evidence">evidence · 核验参考辅助</option><option value="speculative">speculative · 假设性建议</option></select>
-              <label class="field-label" for="repair-backend">修复引擎</label><select id="repair-backend"></select>
-              <label class="field-label" for="planner">规划方式</label><select id="planner"><option value="rules">本地规则 · 无需密钥</option><option value="local">本地 Qwen3-VL · 无需 API</option><option value="api">视觉 API</option></select><small id="planner-note" class="field-note">本地规则不会发送图像。</small>
-              <div class="field-row"><label class="field-label" for="candidate-number">候选数量</label><select id="candidate-number"><option value="1">1 个</option><option value="2" selected>2 个</option><option value="3">3 个</option></select></div>
-              <label class="field-label" for="rationale">修复依据（可选）</label><textarea id="rationale" maxlength="2000" rows="2" placeholder="留空时记录默认依据；也可填写可见线索或参考来源。"></textarea>
-              <label class="field-label" for="expert-notes">专家意见</label><textarea id="expert-notes" maxlength="2000" rows="2" placeholder="修复人员修改建议（为主）；可与依据分开记录。"></textarea>
-              <label class="field-label" for="instructions">修复备注</label><textarea id="instructions" maxlength="2000" rows="3" placeholder="例如：保留现有色调，只修补细裂缝。"></textarea>
-              <label class="check-row"><input id="allow-enhanced" type="checkbox"><span>确认执行加强修复（结果不代表历史定稿）</span></label><label class="check-row"><input id="allow-generative-attempt" type="checkbox"><span>允许 AI 尝试性补全大面积缺损（实验：扩散生成，须按假设归档）</span></label>
-              <label class="check-row"><input id="controlnet" type="checkbox" disabled><span>推测模式使用结构控制</span></label>
-              <div class="budget-row"><label>修订轮数 <input id="revisions" type="number" min="0" max="2" value="2"></label><label>时间上限 <input id="timeout" type="number" min="10" max="3600" value="300"></label></div>
-              </div>
-              </details>
-            </div>
-            <div class="execution-section"><div class="section-title"><span>执行进度</span><span class="status-text"><span id="job-status">尚未开始</span> · <b id="job-percent">0%</b></span></div><div class="progress-track"><span id="job-progress"></span></div><div id="progress-estimate" class="progress-estimate">等待任务</div><div class="action-row"><button class="button cancel-button hidden" data-action="cancel-job">取消当前任务</button><button class="button hidden" data-action="resume-job" id="resume-button">从检查点续跑</button></div><div id="event-log" class="event-log"><div class="empty-log">生成任务后显示规划、工具调用与检查结果。</div></div></div>
-          </aside>
-        </div>
-      </section>
-
-      <section id="page-tools" class="page hidden">
-        <div class="tools-layout">
-          <div class="tools-main">
-            <div class="page-intro"><div><h2>辅助工具</h2><p>选区建议需要人工确认；自动分割不等于病害诊断。</p></div></div>
-            <section class="tool-panel"><div class="panel-heading"><div><h3>辅助选区</h3><p>使用细线分析或 SAM 点/框提示，再检查并应用掩膜。</p></div><span id="sam-status" class="quiet-badge">待命</span></div><div class="action-grid"><button class="button" data-action="propose-damage">分析细线候选</button><button class="button" data-action="sam-point">SAM 点选</button><button class="button" data-action="sam-box">SAM 框选</button><button class="button" data-action="run-sam">执行分割</button><button class="button" data-action="clear-prompts">清除提示</button></div><div id="proposal-note" class="notice">辅助选区还未生成。</div><div class="proposal-preview"><img id="proposal-image" class="hidden"><div id="proposal-empty" class="empty-inline">候选掩膜预览</div></div><div class="action-row"><button class="button" data-action="use-proposal" disabled>替换当前掩膜</button><button class="button" data-action="merge-proposal" disabled>与当前掩膜合并</button></div></section>
-            <section class="tool-panel"><div class="panel-heading"><div><h3>参考资料与证据</h3><p>来源和对应关系会记录到修复档案中。</p></div><button class="button" data-action="add-reference">导入参考</button></div><div class="reference-search"><input id="reference-query" placeholder="题材 / 来源关键词"><input id="reference-group" placeholder="壁画分组"><button class="button" data-action="search-references">检索</button></div><div id="reference-list" class="reference-list"><div class="empty-inline">暂无参考资料</div></div><div class="action-row"><button class="button" data-action="register-reference" disabled>配准所选参考</button><button class="button" data-action="approve-reference" disabled>核验应用区域</button></div><div id="registration-note" class="notice">视觉相似不等于历史证据。</div><div id="registration-preview" class="registration-preview"></div></section>
+    <main class="main">
+      <section class="stage">
+        <div class="stage-bar">
+          <div class="modes" id="modes">
+            <button data-mode="original" class="active">原图</button>
+            <button data-mode="damage">缺损图</button>
+            <button data-mode="overlay">叠加</button>
+            <button data-mode="result">修复结果</button>
+            <button data-mode="compare">拖动对比</button>
+            <button data-mode="diff">差异</button>
           </div>
-          <div class="tools-side">
-            <section class="tool-panel"><div class="panel-heading"><div><h3>数据与评测</h3><p>固定测试集应按原壁画分组，避免图像泄漏。</p></div></div><div class="stack-actions"><button class="button" data-action="import-dataset">导入数据清单 JSONL</button><button class="button" data-action="export-splits">导出分组划分</button><button class="button" data-action="evaluate-pair">配对目标评测</button><button class="button" data-action="batch-jobs">批量修复任务</button></div><div id="dataset-note" class="notice">真实病害图没有配对目标时，只能做工程检查。</div></section>
-            <section class="tool-panel"><div class="panel-heading"><div><h3>模型与维护</h3><p>本机模型按需加载，单次任务顺序使用 GPU。</p></div></div><div class="stack-actions"><button class="button" data-action="show-models">查看模型环境</button><button class="button" data-action="backup-workspace">备份工作空间</button></div></section>
+          <div class="compare-tools" id="compare-tools" hidden>
+            <span>原图</span>
+            <input id="compare-range" type="range" min="0" max="100" value="50">
+            <span>结果</span>
           </div>
         </div>
+        <div class="viewport" id="viewport">
+          <div class="canvas-wrap" id="canvas-wrap">
+            <canvas id="view"></canvas>
+            <canvas id="paint" class="paint"></canvas>
+            <div id="swipe" class="swipe" hidden></div>
+            <div id="empty" class="empty">打开一张壁画照片，或加载示例坐佛图开始。</div>
+          </div>
+        </div>
+        <div class="legend" id="legend"></div>
       </section>
 
-      <section id="page-history" class="page hidden">
-        <div class="history-page"><div class="page-intro"><div><div class="crumb">工作空间 <span>/</span> 历史记录</div><h2>修复记录</h2></div><button class="button" data-page="workbench">返回工作台</button></div><input id="history-filter" class="history-search" placeholder="按图像名称筛选"><div id="history-list" class="history-list"></div></div>
-      </section>
+      <aside class="panel">
+        <section>
+          <h3>1. 识别缺损</h3>
+          <p class="hint" id="detect-hint">自动识别会针对<strong>当前画布</strong>生成多值化缺损图（修好一轮后，再点识别就是对上一轮结果再找缺损，不是只能对着最初原图）。黑色为不修复。本地检测会补上密布小坑；若有 DeepSeek key，会把 API 框与本地结果融合。</p>
+          <p class="round-status" id="round-status">尚未开始。</p>
+          <label class="row"><span>检测强度</span><input id="detect-strength" type="range" min="20" max="100" value="70"><em id="detect-strength-val">0.70</em></label>
+          <label class="check"><input id="use-api" type="checkbox" checked> 同时调用 API（无 key 时自动只用本地）</label>
+          <div class="actions">
+            <button id="btn-detect" class="primary">识别当前图</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>手动画缺损</h3>
+          <p class="hint">选择类型后在图上涂抹，笔迹会留在图上，直到点「合并到缺损图」或「清空笔迹」。合并会把笔迹加进当前缺损图（还没有缺损图时会新建）。橡皮会在合并后把涂到的区域改回「不修复」。</p>
+          <div id="brush-types" class="chips"></div>
+          <label class="row"><span>笔刷</span><input id="brush-size" type="range" min="4" max="80" value="18"><em id="brush-size-val">18</em></label>
+          <div class="actions">
+            <button id="btn-eraser" class="ghost">橡皮</button>
+            <button id="btn-apply-paint">合并到缺损图</button>
+            <button id="btn-clear-paint" class="ghost">清空笔迹</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>2. 修改建议</h3>
+          <div id="advice" class="advice">识别缺损后，这里会给出分类修复流程和色彩增强建议。</div>
+          <div class="actions">
+            <button id="btn-propose">生成建议与流程</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>3. 修复</h3>
+          <p class="hint">一键修复按建议跑完分类修复，并可做色彩增强。若已训练壁画纹理网络，小坑和中小缺失会优先走该网络（Telea 引导后补回颗粒），而不再默认两轮 Telea 抹平。若这一轮已经修好，再点一键会先对当前结果重新识别再修复。DeepSeek 不能生成图像，选择 API 修补时会说明并回退到本地模型。拖动对比始终对照最初原图。</p>
+          <label class="check"><input id="do-color" type="checkbox" checked> 一键时包含色彩增强</label>
+          <div class="actions">
+            <button id="btn-oneclick" class="primary">一键修复</button>
+            <button id="btn-local">仅本地分类修复</button>
+            <button id="btn-api" class="ghost">尝试 API 修补</button>
+            <button id="btn-undo" class="ghost">撤销上一步</button>
+          </div>
+        </section>
+
+        <section id="auto-iterate-section">
+          <h3 id="auto-iterate-title">AI 自动修复</h3>
+          <p class="hint" id="auto-iterate-hint">一键连续跑 10 轮「API 视觉识别 + 本机模型修复」，中间不用手画，也不用每轮确认。DeepSeek 只负责看图和建议，不能生成修补像素；每轮像素修补仍走本机路由（壁画纹理网 / LaMa / NS 等）。某轮 API 失败会提示并回退本地识别，然后继续。色彩增强默认只在所选轮次的最后一轮（第 10 轮）做。可随时停止，也可撤销或恢复最初原图。</p>
+          <label class="row" for="auto-rounds"><span>轮次</span><input id="auto-rounds" type="number" min="1" max="20" value="10" step="1" inputmode="numeric"><em>1–20，默认 10</em></label>
+          <p class="round-status" id="auto-status">尚未开始自动修复。</p>
+          <div class="actions">
+            <button id="btn-auto-10" class="primary">AI 自动修复 10 次</button>
+            <button id="btn-auto-stop" class="ghost" disabled>停止</button>
+            <button id="btn-revert-original" class="ghost">恢复最初原图</button>
+          </div>
+        </section>
+
+        <section>
+          <h3>4. 色彩增强</h3>
+          <p class="hint" id="color-hint">对照片做数字色彩增强，不是历史色彩还原。默认复用本机 Lab vibrance。</p>
+          <label class="row"><span>强度</span><input id="color-strength" type="range" min="0" max="70" value="35"><em id="color-strength-val">0.35</em></label>
+          <div class="actions">
+            <button id="btn-enhance">应用增强</button>
+            <button id="btn-undo-color" class="ghost">还原增强</button>
+          </div>
+        </section>
+
+        <p class="disclaimer">所有结果都是对照片做的数字修补或增强，不是历史原貌或文物定稿。</p>
+      </aside>
     </main>
+
+    <footer class="status">
+      <div id="progress-bar"><span id="progress-fill"></span></div>
+      <div id="status-text">就绪</div>
+    </footer>
   </div>
 
-  <div id="settings-modal" class="modal hidden"><div class="modal-backdrop" data-action="close-settings"></div><div class="modal-card"><div class="modal-head"><h2>视觉 API 设置</h2><button class="icon-button" data-action="close-settings" aria-label="关闭">×</button></div><p>仅在选择 API 规划器时发送缩略图、掩膜预览和备注。</p><label>接口协议<select id="api-kind"><option value="responses">Responses</option><option value="chat_completions">Chat Completions 兼容服务</option></select></label><label>服务根地址<input id="api-base" placeholder="https://api.openai.com/v1"></label><label>视觉模型<input id="api-model" placeholder="账户可用的视觉模型"></label><label>API 密钥<input id="api-key" type="password" autocomplete="new-password" placeholder="留空以保留当前密钥"></label><label class="check-row"><input id="api-json" type="checkbox" checked><span>启用 JSON 输出格式</span></label><div id="api-error" class="error-text"></div><h3>云端全图重绘（Grok Imagine）</h3><p>用于三分屏右栏“全 AI 生成”；发送完整原图重绘整幅，结果按假设归档。留空密钥则保留当前密钥。</p><label>服务根地址<input id="imagine-base" placeholder="https://api.x.ai/v1"></label><label>模型名<input id="imagine-model" placeholder="grok-imagine-image-2.0"></label><label>API 密钥<input id="imagine-key" type="password" autocomplete="new-password" placeholder="留空以保留当前密钥"></label><div class="modal-actions"><button class="button" data-action="close-settings">取消</button><button class="button primary" data-action="save-settings">保存设置</button></div></div></div>
-  <div id="reference-modal" class="modal hidden"><div class="modal-backdrop" data-action="close-reference"></div><div class="modal-card"><div class="modal-head"><h2>导入参考资料</h2><button class="icon-button" data-action="close-reference" aria-label="关闭">×</button></div><p>来源与许可会写入修复档案；视觉相似不等于历史证据。</p><label>来源 URL 或馆藏编号<input id="ref-source" placeholder="https://... 或馆藏号"></label><label>许可或使用依据<input id="ref-license" placeholder="CC0 / 授权说明"></label><label>壁画 / 洞窟分组<input id="ref-group" placeholder="同一壁画的图像填相同分组"></label><label>对应关系<select id="ref-relation"><option value="same_mural">同一壁画</option><option value="tracing">线稿/摹本</option><option value="related">同题材相关</option></select></label><div id="ref-error" class="error-text"></div><div class="modal-actions"><button class="button" data-action="close-reference">取消</button><button class="button primary" data-action="save-reference">导入</button></div></div></div>
-  <div id="verify-modal" class="modal hidden"><div class="modal-backdrop" data-action="close-verify"></div><div class="modal-card"><div class="modal-head"><h2>核验可应用区域</h2><button class="icon-button" data-action="close-verify" aria-label="关闭">×</button></div><p>当前掩膜就是允许从参考图重建的区域。请确认配准覆盖范围与对应关系后再核验。</p><label>对应关系与核验依据<textarea id="verify-note" rows="4" maxlength="2000" placeholder="例如：同一壁画 1963.252 的右上部，依据线稿与题记对应。"></textarea></label><div id="verify-error" class="error-text"></div><div class="modal-actions"><button class="button" data-action="close-verify">取消</button><button class="button primary" data-action="save-verify">确认核验</button></div></div></div>
-  <div id="damage-modal" class="modal hidden"><div class="modal-backdrop" data-action="close-damage-list"></div><div class="modal-card damage-modal-card"><div class="modal-head"><h2>缺损清单 <span id="damage-status" class="quiet-badge">待分析</span></h2><button class="icon-button" data-action="close-damage-list" aria-label="关闭">×</button></div><p>点击任一项，主图会框出对应区域；所有项都允许尝试修复，不再按风险分类拦截。没有掩膜的项会自动按框生成矩形掩膜。</p><div class="action-row"><button class="button primary" data-action="run-all-defects" disabled>运行全部</button><button class="button" data-action="add-manual-defect">手动添加缺损区域</button></div><label class="check-row compact damage-generative-row"><input id="damage-generative" type="checkbox"><span>AI 生成式补全（实验：大面积直接生成，结果只能按假设归档）</span></label><div id="damage-list" class="damage-list"><div class="empty-inline">分析后逐项显示缺损，或手动添加</div></div><div id="damage-note" class="notice">所有缺损都可以尝试修复；结果不满意可以重跑。</div><div class="proposal-preview"><img id="damage-image" class="hidden"><div id="damage-empty" class="empty-inline">选中一项查看定位</div></div></div></div>
-  <div id="triple-modal" class="modal hidden"><div class="modal-backdrop" data-action="close-triple-view"></div><div class="modal-card triple-card"><div class="modal-head"><h2>三分屏对照</h2><button class="icon-button" data-action="close-triple-view" aria-label="关闭">×</button></div><p>左：原图；中：对当前缺损候选并集做 AI 大面积补全；右：按原图结构做全图 AI 生成。中/右均为推测结果，不是历史原貌。</p><div class="triple-grid"><section class="triple-panel"><h3>1 · 原图</h3><div class="triple-image"><img id="triple-original" alt="原图"></div><small>原始工作图，不改动。</small></section><section class="triple-panel"><h3>2 · AI 修补大面积</h3><div class="triple-image"><img id="triple-large" class="hidden" alt="AI 大面积修补"></div><small id="triple-large-status">未生成</small><button class="button primary" data-action="generate-large-panel">生成大面积修补</button></section><section class="triple-panel"><h3>3 · 全 AI 生成</h3><div class="triple-image"><img id="triple-full" class="hidden" alt="全 AI 生成"></div><small id="triple-full-status">未生成</small><button class="button primary" data-action="generate-full-panel">生成全图</button></section></div></div></div>
-  <div id="toast" class="toast hidden"></div>
+  <div id="modal" class="modal" hidden>
+    <div class="sheet">
+      <h3>API 设置</h3>
+      <p class="hint">暂时默认使用 DeepSeek。Key 只保存在本机项目的 .env 中，不会写入仓库。DeepSeek 可以看图并给出建议，但不能生成修补像素。</p>
+      <label>提供商
+        <select id="set-provider">
+          <option value="deepseek">DeepSeek（默认）</option>
+          <option value="openai">OpenAI 兼容接口（预留）</option>
+          <option value="local">仅本地</option>
+        </select>
+      </label>
+      <label>API Key
+        <input id="set-key" type="password" autocomplete="off" placeholder="不会显示已保存的密钥">
+      </label>
+      <label>接口地址
+        <input id="set-base" value="https://api.deepseek.com">
+      </label>
+      <label>模型
+        <input id="set-model" value="deepseek-flash">
+      </label>
+      <p class="hint" id="api-status"></p>
+      <div class="actions">
+        <button id="btn-save-api" class="primary">保存</button>
+        <button id="btn-close-api" class="ghost">关闭</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

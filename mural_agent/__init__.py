@@ -1,2 +1,0 @@
-"""Local mural restoration workbench."""
-
